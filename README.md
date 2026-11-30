@@ -9,6 +9,9 @@
 > 完整变更见 `CHANGELOG.md` 的 `## v0.5.1 — 2026-11-12` 段；界面仍是 GTK3 / Adwaita 原生（v0.4.0 起）。
 > 依赖不变（`python3-gi` + `gir1.2-gtk-3.0`，系统包，安装包会自动装）；数据格式向后兼容，从旧版升级会沿用原数据。
 
+**反馈、提问、想要的功能** → [提一个 Issue](https://gitee.com/xinming-chenniang/desktop-todo/issues)（不用注册也能看，登录即可发）；
+也可以直接发邮件到 **xinming-chenniang@qq.com**。觉得有用就给个 ⭐ Star，别的 UOS 用户更容易找到它。
+
 ![主界面](assets/preview-main.png)
 
 ## 下载
@@ -67,4 +70,4 @@ sha256sum -c SHA256SUMS                                               # 整包�
 
 MIT，见 [LICENSE](LICENSE)。
 
-> 本仓库由开发仓自动发布；同一份内容同时镜像在 GitHub 与 Gitee。
+> 本仓库由开发仓自动发布。当前镜像只维护 Gitee 这一处。
