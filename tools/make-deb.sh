@@ -80,7 +80,7 @@ Depends: python3 (>= 3.7), python3-gi, gir1.2-gtk-3.0, libx11-6
 Installed-Size: $SIZE
 Maintainer: xinming-chenniang <xinming-chenniang@users.noreply.github.com>
 Homepage: https://gitee.com/xinming-chenniang/desktop-todo
-Description: 桌面待办清单挂件（统信 UOS / Deepin）
+Description: 桌面待办挂件（统信 UOS / Deepin）
  常驻桌面右上角的待办清单：无标题栏、可拖动、回车即记，支持三态（未完成 /
  等待中 / 已完成）、子步骤、优先级、情境标签与到点提醒。
  .

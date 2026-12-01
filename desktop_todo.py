@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""桌面待办清单挂件（统信 UOS / Deepin X11 + GTK3）。
+"""桌面待办挂件（统信 UOS / Deepin X11 + GTK3）。
 
 一个常驻桌面、无边框的小窗口：回车添加、点勾选完成、右键条目标记「等待中」，
 点 × 删除，所有改动立即写入 JSON，重开自动恢复待办与窗口位置。
@@ -69,7 +69,7 @@ except (ImportError, ValueError):      # 没装 python3-gi 时 --doctor / --data
 APP_ID = "desktop-todo"
 # 商店规范要求倒置域名做包名；窗口类名/数据目录仍用 APP_ID，避免老用户数据搬家
 APP_STORE_ID = "com.github.xinming-chenniang.desktoptodo"
-APP_VERSION = "0.5.1"      # 发布版本；--version 打印它，--doctor 报告头部也带着它
+APP_VERSION = "0.5.2"      # 发布版本；--version 打印它，--doctor 报告头部也带着它
 DATA_VERSION = 1           # todos.json 的格式版本；改结构时 +1，并在 MIGRATIONS 里补迁移
 MIGRATIONS = {}            # {旧版本号: 函数(raw)->raw}；目前没有历史格式，先留好升级路径
 
@@ -1069,7 +1069,7 @@ def _desktop_entry(autostart):
     entry = [
         "[Desktop Entry]",
         "Type=Application",
-        "Name=桌面待办清单",
+        "Name=桌面待办挂件",
         "Name[en]=Desktop To-do",
         "Comment=常驻桌面的待办清单挂件",
         "Comment[en]=Desktop to-do widget",
@@ -1097,7 +1097,7 @@ def _write_entry(path, text):
 def autostart_install():
     """写入开机自启（同时写应用条目），返回退出码。"""
     app_entry = app_entry_target()
-    # .deb 已经装了系统级菜单条目；再写一份用户级的会出现两个「桌面待办」
+    # .deb 已经装了系统级菜单条目；再写一份用户级的会出现两个「桌面待办挂件」
     if not _has_system_entry():
         _write_entry(app_entry, _desktop_entry(autostart=False))
         print("已写入应用菜单条目: %s（Deepin/UOS 用它解析自启项的应用 id）" % app_entry)
@@ -1201,7 +1201,9 @@ class Store(object):
                    "width": None, "height": None, "done_collapsed": False,
                    "sound": True,
                    # 只表示「用户对开机自启表过态」：关掉后不再被默认打开（v0.5.1）
-                   "autostart_decided": False}
+                   "autostart_decided": False,
+                   # 首次启动引导（v0.5.2）：只写进 todos.json 的 ui，不新增文件、不联网
+                   "tour_done": False, "tour_shows": 0}
         self.archive = []                 # 归档：完成的（过 00:00）/ 清掉的 / 删掉的都进这里
         self._next_id = 1
         self.load_error = None            # 读取被拒绝的原因（例如数据来自更新版本）
@@ -1315,6 +1317,12 @@ class Store(object):
                 self.ui["sound"] = ui["sound"]
             if isinstance(ui.get("autostart_decided"), bool):
                 self.ui["autostart_decided"] = ui["autostart_decided"]
+            if isinstance(ui.get("tour_done"), bool):
+                self.ui["tour_done"] = ui["tour_done"]
+            shows = ui.get("tour_shows")
+            if isinstance(shows, int) and not isinstance(shows, bool) \
+                    and 0 <= shows <= 99:
+                self.ui["tour_shows"] = shows
             hotkey = ui.get("hotkey")
             if isinstance(hotkey, str) and parse_hotkey(hotkey) is not None:
                 self.ui["hotkey"] = hotkey
@@ -2046,6 +2054,13 @@ button.linkbtn {
 button.linkbtn:hover { text-decoration: underline; }
 button.linkbtn.warn { color: @warning_color; }
 
+/* 首次启动引导（v0.5.2）：淡底提示条，不弹窗、不抢焦点 */
+.tour {
+  background-color: alpha(@theme_selected_bg_color, 0.10);
+  border-radius: 6px; padding: 5px 7px;
+}
+.tour label { color: alpha(@theme_fg_color, 0.78); font-size: 8.5pt; }
+
 .empty-title { color: alpha(@theme_fg_color, 0.72); font-size: 11pt; }
 .empty-sub { color: alpha(@theme_fg_color, 0.50); font-size: 9pt; }
 
@@ -2715,7 +2730,7 @@ class Row(Gtk.EventBox):
 # 主窗口
 # --------------------------------------------------------------------------- #
 class TodoWindow(object):
-    """桌面待办面板（无边框、默认不置顶；条目可拖拽排序）。"""
+    """桌面待办挂件面板（无边框、默认不置顶；条目可拖拽排序）。"""
 
     REGROUP_DELAY_MS = 1200       # 状态变了多久之后把它归位（留出双击改名的窗口）
 
@@ -2752,6 +2767,7 @@ class TodoWindow(object):
         self._undo_job = None
         self._alert = None
         self._hint_job = None
+        self._tour_on = False             # 首次启动引导当前是否「应显示」（v0.5.2）
         self._remind_job = None
         self._archive_window = None
         self._alpha_dialog = None
@@ -2780,6 +2796,8 @@ class TodoWindow(object):
         if visible:
             win.show_all()
             win.present()
+            # 首次启动引导等窗口真的获得焦点再显示（自启拉起时用户可能不在）
+            self.win.connect("focus-in-event", self._on_window_focus)
             self._default_autostart_once()
             self._apply_collapsed()
             self._restore_geometry()
@@ -2847,7 +2865,7 @@ class TodoWindow(object):
     # ---- 组装 ----
     def _build(self):
         win = self.win
-        win.set_title(tr("桌面待办清单", "Desktop To-do"))
+        win.set_title(tr("桌面待办挂件", "Desktop To-do"))
         win.set_decorated(False)
         win.set_skip_taskbar_hint(True)
         win.set_skip_pager_hint(True)
@@ -2913,17 +2931,62 @@ class TodoWindow(object):
         if getattr(self, "_session_warn_on", False):
             self._apply_session_warn()
         else:
-            self.session_warn.hide()
+            self._sync_warn_visibility()
+
+    def _warn_visible(self):
+        return getattr(self, "_session_warn_on", False) or self._hotkey_warn_on
 
     def _sync_warn_visibility(self):
-        """会话提示 / 快捷键提示共用一行：折叠时收起，展开且有内容时显示。"""
+        """顶部提示区：折叠时全收起；警告优先于首次引导（同时出现太挤，
+        而警告是故障信息，用户按了没反应必须看得见）。"""
         if bool(self.store.ui.get("collapsed")):
             self.session_warn.hide()
+            self.tour_bar.hide()
             return
-        if getattr(self, "_session_warn_on", False) or self._hotkey_warn_on:
+        warned = self._warn_visible()
+        if warned:
             self.session_warn.show()
         else:
             self.session_warn.hide()
+        self.tour_bar.set_visible(bool(self._tour_on) and not warned)
+
+    # ---- 首次启动引导（v0.5.2）：治「关掉后找不回」，治不了「装完没看见」 ----
+    TOUR_MAX_SHOWS = 3
+
+    def _maybe_show_tour(self):
+        """窗口首次获得焦点后再显示：自启拉起时用户可能不在，那会儿弹出来没人看。
+
+        有故障警告时不显示、也不消耗次数（等警告消失后下次获得焦点再出来）。
+        """
+        if bool(self.store.ui.get("tour_done")):
+            return
+        if self._warn_visible():
+            return
+        if int(self.store.ui.get("tour_shows") or 0) >= self.TOUR_MAX_SHOWS:
+            return
+        if bool(self.store.ui.get("collapsed")):
+            return                      # 折叠态只有标题条，先不展开打扰用户
+        self.store.ui["tour_shows"] = int(self.store.ui.get("tour_shows") or 0) + 1
+        self.store.save()
+        self._tour_on = True
+        self._sync_warn_visibility()
+
+    def _dismiss_tour(self):
+        self.store.ui["tour_done"] = True
+        self.store.save()
+        self._tour_on = False
+        self._sync_warn_visibility()
+        self.flash_hint(tr("右键标题栏有菜单：折叠 / 自启 / 退出",
+                           "Right-click the title bar for menu: collapse / autostart / quit"))
+
+    def _show_tour_manually(self):
+        """右键菜单「使用说明」：随时唤回，不受次数上限与 tour_done 限制。"""
+        self._tour_on = True
+        self._sync_warn_visibility()
+
+    def _on_window_focus(self, _widget, _event):
+        self._maybe_show_tour()
+        return False
 
     def _schedule_hotkey_retry(self):
         """键可能只是「启动时被别的程序临时占着」：隔一会儿再试一次，自愈。"""
@@ -3126,6 +3189,38 @@ class TodoWindow(object):
         self.footer.pack_start(self.undo_btn, False, False, 0)
         self.footer.pack_start(self.alert_btn, False, False, 0)
         self.footer.pack_end(self.archive_btn, False, False, 0)
+        # 首次启动引导（v0.5.2）：两行提示 + 「知道了」，不弹窗、不抢焦点、不自动消失；
+        # 只在窗口首次获得焦点后出现（自启拉起时用户可能不在），最多自动出现 3 次。
+        self.tour_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.tour_bar.get_style_context().add_class("tour")
+        self.tour_bar.set_no_show_all(True)
+        self.tour_bar.set_margin_start(16)
+        self.tour_bar.set_margin_end(16)
+        self.tour_bar.set_margin_top(6)
+        self.tour_bar.set_margin_bottom(4)
+        tour_text = Gtk.Label(label=tr(
+            "它没有桌面图标，也不在任务栏里 —— 这是故意的。\n"
+            "关掉后按 Super+T 唤回，或从开始菜单再打开一次。\n"
+            "右键标题栏有菜单（折叠 / 自启 / 退出）。",
+            "It has no desktop icon and no taskbar entry — that is intentional.\n"
+            "Press Super+T to recall it, or reopen it from the application menu.\n"
+            "Right-click the title bar for the menu (collapse / autostart / quit)."))
+        tour_text.set_xalign(0.0)
+        tour_text.set_line_wrap(True)
+        self.tour_bar.pack_start(tour_text, False, False, 0)
+        self.tour_ok_btn = Gtk.Button(label=tr("知道了", "Got it"))
+        self.tour_ok_btn.get_style_context().add_class("linkbtn")
+        self.tour_ok_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.tour_ok_btn.set_halign(Gtk.Align.END)
+        self.tour_ok_btn.connect("clicked", lambda _b: self._dismiss_tour())
+        self.tour_bar.pack_start(self.tour_ok_btn, False, False, 0)
+        # 子部件先显式 show，再整体 hide：bar 带 no_show_all，父级 show_all 不会拉起它，
+        # 但之后 bar.set_visible(True) 时需要里面的文字和按钮已处于可见状态
+        # （否则只有一块空底色 —— 实测踩过）。
+        tour_text.show()
+        self.tour_ok_btn.show()
+        self.tour_bar.hide()
+        self.content.pack_start(self.tour_bar, False, False, 0)
         # Wayland 会话提示：只有检测到才显示（见 _apply_session_warn）
         self.session_warn = Gtk.Label(label="", xalign=0.0)
         self.session_warn.get_style_context().add_class("hint")
@@ -3165,6 +3260,9 @@ class TodoWindow(object):
         self.window_menu.append(Gtk.SeparatorMenuItem())
         item = Gtk.MenuItem(label=tr("查看归档…", "View archive…"))
         item.connect("activate", lambda _i: self.open_archive())
+        self.window_menu.append(item)
+        item = Gtk.MenuItem(label=tr("使用说明", "Getting started"))
+        item.connect("activate", lambda _i: self._show_tour_manually())
         self.window_menu.append(item)
         self.window_menu.append(Gtk.SeparatorMenuItem())
         item = Gtk.MenuItem(label=tr("退出", "Quit"))
@@ -3972,11 +4070,7 @@ class TodoWindow(object):
                 widget.set_visible(bool(self.filter_query))
             else:
                 widget.show()
-        if collapsed or not (getattr(self, "_session_warn_on", False)
-                             or self._hotkey_warn_on):
-            self.session_warn.hide()
-        else:
-            self.session_warn.show()
+        self._sync_warn_visibility()
         self._draw_collapse_icon(collapsed)
         if collapsed:
             width, height = self._collapsed_size()
@@ -4626,7 +4720,7 @@ class ArchiveWindow(object):
         self.app = app
         self._drag = None
         self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self.win.set_title(tr("归档 · 桌面待办清单", "Archive · Desktop To-do"))
+        self.win.set_title(tr("归档 · 桌面待办挂件", "Archive · Desktop To-do"))
         self.win.set_decorated(False)
         self.win.set_skip_taskbar_hint(True)
         self.win.set_skip_pager_hint(True)
@@ -5842,7 +5936,7 @@ def _write_crash_log(error):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description=tr("桌面待办清单挂件", "Desktop to-do widget"))
+        description=tr("桌面待办挂件", "Desktop to-do widget"))
     parser.add_argument("--version", action="version",
                         version="desktop-todo %s" % APP_VERSION)
     parser.add_argument("--check", action="store_true",
@@ -5888,7 +5982,7 @@ def main(argv=None):
             sys.stderr.write("--add 需要非空文本\n")
             return 2
         if raise_running_instance(("add\t%s\n" % text).encode("utf-8")):
-            print("已添加到正在运行的桌面待办：%s" % text)
+            print("已添加到正在运行的桌面待办挂件：%s" % text)
             return 0
         store = Store(data_file())
         item = store.add(text)
@@ -5967,7 +6061,7 @@ def main(argv=None):
         return run_doctor()
 
     if raise_running_instance():
-        print("桌面待办清单已经在运行，已把它叫到最前面（任务栏里没有它，这是唤回方式）。")
+        print("桌面待办挂件已经在运行，已把它叫到最前面（任务栏里没有它，这是唤回方式）。")
         return 0
 
     kind, detail = session_kind()

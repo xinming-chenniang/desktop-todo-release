@@ -28,7 +28,7 @@ export SOURCE_DATE_EPOCH
 echo "== SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
 
 APPID="com.github.xinming-chenniang.desktoptodo"
-APP_NAME="桌面待办"
+APP_NAME="桌面待办挂件"
 VERSION3=$(python3 - <<'PY'
 import re
 print(re.search(r'^APP_VERSION = "([^"]+)"', open('desktop_todo.py', encoding='utf-8').read(), re.M).group(1))
