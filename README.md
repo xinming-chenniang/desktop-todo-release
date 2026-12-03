@@ -15,7 +15,7 @@
 
 - 安装包（推荐）：[desktop-todo_0.5.2_all.deb](desktop-todo_0.5.2_all.deb)（81 KB）
 - 源码：[desktop_todo.py](desktop_todo.py)（单文件，`python3 desktop_todo.py` 直接运行）
-- 校验：deb 的 SHA256 `342d7e2f0a896adc8aecfa891c63b99e16de84097bf17d38c5a496a6a6a23555`；完整清单见 `SHA256SUMS`（**源码与安装包各一行**），
+- 校验：deb 的 SHA256 `d39d4ec933327522e882114162f273a2577027780c2f7e43fc1e4596f0255c60`；完整清单见 `SHA256SUMS`（**源码与安装包各一行**），
   在同时下载两个文件后运行 `sha256sum -c SHA256SUMS`
 
 ## 安装（三步）
