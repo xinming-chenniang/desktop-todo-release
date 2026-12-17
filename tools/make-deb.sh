@@ -9,10 +9,15 @@
 #   * 程序装到 /opt/desktop-todo/，/usr/bin/desktop-todo 只是三行 wrapper；
 #   * 依赖声明 python3-gi / gir1.2-gtk-3.0 —— 缺 GTK3 时由包管理器装，而不是让用户看到 ImportError；
 #   * 卸载不删用户数据（~/.local/share/desktop-todo），在说明里写清楚。
+#   * 源码在 /mnt/*（WSL 的 9p/DrvFs 盘）上时，目录权限恒 777，dpkg-deb 会拒绝
+#     （control directory has bad permissions 777）。这种情况下自动把构建输入
+#     拷到 ext4 的家目录暂存区构建，再把产物拷回 dist/，因此本脚本在 WSL 里
+#     从 Windows 盘直接跑也是通的。
 
 set -eu
 
-cd "$(dirname "$0")/.."
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+cd "$SRC"
 
 # 可复现构建：固定时间戳。同一份源码 + 同一个 SOURCE_DATE_EPOCH → 同一份 deb 字节，
 # 第三方可以自己重打一遍核对哈希。优先级：环境变量 > 最近一次 commit 时间 > 当前时间。
@@ -31,10 +36,25 @@ print(re.search(r'^APP_VERSION = "([^"]+)"', open('desktop_todo.py', encoding='u
 PY
 )
 PKG="desktop-todo"
-STAGE="dist/deb/${PKG}_${VERSION}_all"
-OUT="dist/${PKG}_${VERSION}_all.deb"
 
 echo "== 版本 v$VERSION"
+
+# ---- 选构建目录 -----------------------------------------------------------
+# /mnt/* 是 9p 挂载：chmod 无效、目录恒 777，dpkg-deb 拒绝打包。
+case "$SRC" in
+    /mnt/*)
+        WORK="${XDG_CACHE_HOME:-$HOME/.cache}/desktop-todo-build"
+        echo "== 源码在 9p 挂载（$SRC），改在 $WORK 构建"
+        rm -rf "$WORK"; mkdir -p "$WORK"
+        cp -a desktop_todo.py packaging README.md SECURITY.md CHANGELOG.md LICENSE "$WORK"/
+        cd "$WORK"
+        ;;
+    *)
+        ;;
+esac
+
+STAGE="dist/deb/${PKG}_${VERSION}_all"
+OUT="dist/${PKG}_${VERSION}_all.deb"
 
 if ! python3 desktop_todo.py --check | tail -1 | grep -q "SELFTEST OK"; then
     echo "!! 自检失败，拒绝打包" >&2
@@ -76,7 +96,7 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: all
-Depends: python3 (>= 3.7), python3-gi, gir1.2-gtk-3.0, libx11-6
+Depends: python3 (>= 3.7), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, libx11-6
 Installed-Size: $SIZE
 Maintainer: xinming-chenniang <xinming-chenniang@users.noreply.github.com>
 Homepage: https://gitee.com/xinming-chenniang/desktop-todo
@@ -90,6 +110,14 @@ EOF
 
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT" >/dev/null
 rm -rf "dist/deb"
+
+# ---- 若在暂存区构建，把产物搬回源码的 dist/ ------------------------------
+if [ "$(pwd)" != "$SRC" ]; then
+    mkdir -p "$SRC/dist"
+    cp "$OUT" "$SRC/dist/"
+    cd "$SRC"
+    OUT="dist/$(basename "$OUT")"
+fi
 
 echo "== 校验"
 dpkg-deb -I "$OUT" | sed -n '1,12p'

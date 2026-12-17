@@ -13,14 +13,14 @@
 
 ## 下载
 
-- 安装包（推荐）：[desktop-todo_0.5.2_all.deb](desktop-todo_0.5.2_all.deb)（81 KB）
+- 安装包（推荐）：[desktop-todo_0.5.3_all.deb](desktop-todo_0.5.3_all.deb)（100K）
 - 源码：[desktop_todo.py](desktop_todo.py)（单文件，`python3 desktop_todo.py` 直接运行）
-- 校验：deb 的 SHA256 `d39d4ec933327522e882114162f273a2577027780c2f7e43fc1e4596f0255c60`；完整清单见 `SHA256SUMS`（**源码与安装包各一行**），
+- 校验：deb 的 SHA256 `384f8585b2d27eca35f6c7f7a550da53433851e55ef7e5573f4e5bf17c8c7ca5`；完整清单见 `SHA256SUMS`（**源码与安装包各一行**），
   在同时下载两个文件后运行 `sha256sum -c SHA256SUMS`
 
 ## 安装（三步）
 
-1. 下载本仓库根目录的 `desktop-todo_0.5.2_all.deb`
+1. 下载本仓库根目录的 `desktop-todo_0.5.3_all.deb`
 2. **双击**，按提示输入密码安装
 3. 打开**启动器**，搜「桌面待办挂件」
 
@@ -34,7 +34,7 @@
 
 - **三种状态**：未完成 / 等待中（已着手、在等别人反馈）/ 已完成
 - **GTK3 原生界面**：Pango 排版、主题 symbolic 图标、CSS；默认深色 Adwaita，
-  `DESKTOP_TODO_THEME=light` 切浅色、`=system` 跟随系统；默认 360px 宽，可拉宽，
+  标题栏右键 →「主题」可切深色 / 浅色 / 跟随系统；默认 360px 宽，可拉宽，
   内容列最宽 520 居中
 - **子步骤**：一件事拆成最多 20 步，单独勾选，不影响主条目
 - **今天要办的**与**优先级**：标了今天的浮到最前，高/中优先级在元信息行有徽标

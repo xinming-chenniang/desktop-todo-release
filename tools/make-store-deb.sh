@@ -113,7 +113,7 @@ Version: $VERSION4
 Section: utils
 Priority: optional
 Architecture: $ARCH
-Depends: python3 (>= 3.7), python3-gi, gir1.2-gtk-3.0, libx11-6
+Depends: python3 (>= 3.7), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, libx11-6
 Installed-Size: $SIZE
 Maintainer: xinming-chenniang <xinming-chenniang@users.noreply.github.com>
 Homepage: https://gitee.com/xinming-chenniang/desktop-todo

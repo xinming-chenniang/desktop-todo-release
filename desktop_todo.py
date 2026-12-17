@@ -31,10 +31,10 @@
 交互::
 
     回车 / 「+」      添加待办
-    点文字或方框      标记完成 / 取消完成
+    点左边圆圈        标记完成 / 取消完成（唯一改状态的入口）
+    双击条目          改文字（回车保存、Esc 取消、点到别处也算保存）
     右键条目          等待中 / 今天要办的 / 优先级 / 提醒 / 子步骤 / 删除
     按住条目上下拖     调整顺序（松手即保存，只在同一状态组内）
-    双击条目          改文字
     点 ×             删除该条（8 秒内可撤销）
     拖标题栏          移动窗口
     双击标题栏        折叠 / 展开（右键标题栏还有菜单，含「查看归档…」）
@@ -44,8 +44,10 @@
 """
 
 import argparse
+import calendar
 import csv
 import ctypes
+import datetime
 import json
 import os
 import re
@@ -69,7 +71,7 @@ except (ImportError, ValueError):      # 没装 python3-gi 时 --doctor / --data
 APP_ID = "desktop-todo"
 # 商店规范要求倒置域名做包名；窗口类名/数据目录仍用 APP_ID，避免老用户数据搬家
 APP_STORE_ID = "com.github.xinming-chenniang.desktoptodo"
-APP_VERSION = "0.5.2"      # 发布版本；--version 打印它，--doctor 报告头部也带着它
+APP_VERSION = "0.5.3"      # 发布版本；--version 打印它，--doctor 报告头部也带着它
 DATA_VERSION = 1           # todos.json 的格式版本；改结构时 +1，并在 MIGRATIONS 里补迁移
 MIGRATIONS = {}            # {旧版本号: 函数(raw)->raw}；目前没有历史格式，先留好升级路径
 
@@ -116,7 +118,6 @@ ARCHIVE_MAX = 500          # 归档最多留多少条（超了丢最老的）
 TAG_MAX = 3                 # 一条最多几个情境标签
 TAG_LEN = 8                 # 单个标签最长几个字
 TAG_RE = re.compile(r"(?:^|\s)@([\w\u4e00-\u9fff]{1,%d})(?=\s|$)" % TAG_LEN)
-DOUBLE_CLICK_REVERT_S = 0.8     # 双击进入编辑时，把第一次单击的勾选撤回的时间窗
 REMIND_POLL_MS = 15000          # 到点提醒的检查间隔（15 秒；只在主窗口里跑）
 REMIND_RE = re.compile(r"^\s*(\d{1,2})\s*[:：]\s*(\d{2})\s*$")
 
@@ -133,7 +134,7 @@ STEP_MAX = 20               # 一条待办最多几个子步骤（防止数据�
 PRIORITY_NONE, PRIORITY_MID, PRIORITY_HIGH = 0, 1, 2
 PRIORITY_CYCLE = (PRIORITY_NONE, PRIORITY_HIGH, PRIORITY_MID)
 
-PLACEHOLDER = "记一条，回车保存"
+PLACEHOLDER = "记一条（@18:30 提醒 · @每周三 周期）"
 
 
 _GTK_READY = [False]
@@ -589,6 +590,517 @@ def format_remind_time(when, now=None):
     if (target.tm_year, target.tm_yday) == (tomorrow.tm_year, tomorrow.tm_yday):
         return tr("明天 ", "tomorrow ") + clock
     return "%02d-%02d " % (target.tm_mon, target.tm_mday) + clock
+
+
+# ---------- 周期任务（纯函数层：规则 → 下一期；不碰界面、不碰磁盘）----------
+# 三种 kind 是三种**求值语义**，不是同一个函数换参数：
+#   weekly     每周三      —— 查日历，下一期永远是周三，与这次哪天完成无关
+#   month_day  每月 5 号   —— 查日历，下一期永远是 5 号；日 > 当月天数时夹到月末
+#   interval   每隔 10 天  —— 加天数，落在「基准 + N 天」上，会随基准漂移
+# 只有 interval 有「基准」（按计划日 / 按完成日）；日历型自带绝对定位，没有基准可问。
+REPEAT_WEEK_ZH = ("一", "二", "三", "四", "五", "六", "日")   # 下标 = date.weekday()
+REPEAT_WEEK_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+REPEAT_WEEK_CHARS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5,
+                     "日": 6, "天": 6}     # 「周三」「周天」都认
+REPEAT_TEXT_TIME_RE = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})")
+QUICK_SPEC_MARK = "@"              # 输入框里 @ 后跟时间/周期；认不出的 @ 仍是标签
+QUICK_REPEAT_HEAD = "每"           # 输入框里周期关键词一律「每」开头：@每周三 / @每月5号 / @每10天
+REPEAT_INTERVAL_MAX = 365          # 间隔上限：防手滑写出「每 100000 天」把数据撑坏
+REPEAT_BASES = ("plan", "done")    # 间隔型的基准；写坏 / 没写 → 按完成日
+REPEAT_DEFAULT_HH = 9              # 规则没给时刻时的默认值（与 todo.txt 的 due: 一致）
+
+
+def _repeat_int(value, default, low, high):
+    """把 JSON 里可能是字符串 / 浮点 / None 的数收成区间内的整数；不合规返回 None。"""
+    if value is None:
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return None if number < low or number > high else number
+
+
+def make_repeat(kind, **kw):
+    """校验并规范化一条周期规则；认不出 / 越界返回 None（调用方一律当「没有周期」）。
+
+    存进 ``items[].repeat`` 的三种形态::
+
+        {"kind": "weekly",    "wd": 2, "hh": 9, "mm": 0}        # 每周三 09:00
+        {"kind": "month_day", "day": 5, "hh": 9, "mm": 0}       # 每月 5 号 09:00
+        {"kind": "interval",  "days": 10, "base": "done",       # 每隔 10 天
+                              "hh": 9, "mm": 0}                 # 从完成日起算
+    """
+    hh = _repeat_int(kw.get("hh"), REPEAT_DEFAULT_HH, 0, 23)
+    mm = _repeat_int(kw.get("mm"), 0, 0, 59)
+    if hh is None or mm is None:
+        return None
+    if kind == "weekly":
+        wd = _repeat_int(kw.get("wd"), None, 0, 6)
+        return None if wd is None else {"kind": "weekly", "wd": wd, "hh": hh, "mm": mm}
+    if kind == "month_day":
+        day = _repeat_int(kw.get("day"), None, 1, 31)
+        return None if day is None else {"kind": "month_day", "day": day,
+                                         "hh": hh, "mm": mm}
+    if kind == "interval":
+        days = _repeat_int(kw.get("days"), None, 1, REPEAT_INTERVAL_MAX)
+        if days is None:
+            return None
+        base = kw.get("base")
+        if base not in REPEAT_BASES:
+            base = "done"           # 没写 / 写坏 → 按完成日（拖了就该顺延）
+        return {"kind": "interval", "days": days, "base": base, "hh": hh, "mm": mm}
+    return None
+
+
+def repeat_parse(raw):
+    """把磁盘里读到的值规范化；坏数据、老数据（没有 repeat 字段）一律返回 None。"""
+    if not isinstance(raw, dict):
+        return None
+    fields = dict((key, raw.get(key))
+                  for key in ("wd", "day", "days", "base", "hh", "mm"))
+    return make_repeat(raw.get("kind"), **fields)
+
+
+def _repeat_day(ts):
+    """时间戳 → 本机时区的 date（提醒时间也走本机时区，两边同口径）。"""
+    return datetime.date(*time.localtime(ts)[:3])
+
+
+def _repeat_clock(day, hh, mm):
+    """(date, 时, 分) → 时间戳。用 mktime 走本地时区，和 remind_at 同一个口径。"""
+    return time.mktime((day.year, day.month, day.day, hh, mm, 0, 0, 0, -1))
+
+
+def repeat_next(rule, after, completed=None):
+    """给一条规则和「上一期的时间戳」，算下一期；坏规则返回 None。
+
+    ``after`` 只用来做「严格晚于」的比较 —— **只有 interval 会读它的日期部分**
+    （base="plan" 时当基准）。``completed`` 是这一期实际完成的时间戳，只有
+    interval + base="done" 用得上：这就是「拖了要不要整体顺延」那个开关。
+    """
+    rule = repeat_parse(rule)
+    if rule is None:
+        return None
+    hh, mm = rule["hh"], rule["mm"]
+    kind = rule["kind"]
+    if kind == "weekly":
+        day = _repeat_day(after)
+        ahead = (rule["wd"] - day.weekday()) % 7
+        if ahead:
+            return _repeat_clock(day + datetime.timedelta(days=ahead), hh, mm)
+        cand = _repeat_clock(day, hh, mm)
+        return cand if cand > after else _repeat_clock(
+            day + datetime.timedelta(days=7), hh, mm)
+    if kind == "month_day":
+        day = _repeat_day(after)
+        year, month = day.year, day.month
+        for _ in range(3):
+            last = calendar.monthrange(year, month)[1]
+            cand = _repeat_clock(datetime.date(year, month, min(rule["day"], last)),
+                                 hh, mm)
+            if cand > after:
+                return cand
+            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+        return None
+    # interval：基准 + N 天，然后把这个时刻归一到规则的时间
+    if rule["base"] == "done" and completed is not None:
+        day = _repeat_day(completed)
+    else:
+        day = _repeat_day(after)
+    step = datetime.timedelta(days=rule["days"])
+    for _ in range(400):
+        day = day + step
+        cand = _repeat_clock(day, hh, mm)
+        if cand > after:
+            return cand
+    return None
+
+
+def repeat_catch_up(rule, anchor, now=None, limit=400):
+    """从卡住的 anchor 一期期往后推，直到严格晚于 now；只返回**最近的一期**。
+
+    漏了三期回来，只补一期 —— 把三期提醒一起弹出来是骚扰，不是功能。
+    补报的语义对三种规则都一样，但 weekly 只推 6 次、interval 要 5 次，
+    所以这里必须循环推，不能「anchor + 周期」一步到位。
+    """
+    now = time.time() if now is None else now
+    current = anchor
+    for _ in range(limit):
+        nxt = repeat_next(rule, current)
+        if nxt is None:
+            return None
+        if nxt > now:
+            return nxt
+        current = nxt
+    return None
+
+
+def repeat_label(rule):
+    """写成人话：「每周三 09:00 / 每月 5 号 09:00 / 每隔 10 天 09:00」；坏规则返回空串。"""
+    rule = repeat_parse(rule)
+    if rule is None:
+        return ""
+    clock = "%02d:%02d" % (rule["hh"], rule["mm"])
+    if rule["kind"] == "weekly":
+        wd = rule["wd"]
+        return tr("每周%s %s" % (REPEAT_WEEK_ZH[wd], clock),
+                  "Every %s %s" % (REPEAT_WEEK_EN[wd], clock))
+    if rule["kind"] == "month_day":
+        return tr("每月 %d 号 %s" % (rule["day"], clock),
+                  "Monthly on %d %s" % (rule["day"], clock))
+    if rule["days"] == 1:
+        return tr("每天 %s" % clock, "Daily %s" % clock)
+    suffix = tr("（按计划日）", " (from plan date)") if rule["base"] == "plan" else ""
+    return tr("每隔 %d 天 %s%s" % (rule["days"], clock, suffix),
+              "Every %d days %s%s" % (rule["days"], clock, suffix))
+
+
+def repeat_short_label(rule):
+    """行内徽标用的极短写法（「每周三 / 每月5号 / 每10天」）；坏规则返回空串。"""
+    rule = repeat_parse(rule)
+    if rule is None:
+        return ""
+    if rule["kind"] == "weekly":
+        return tr("每周%s" % REPEAT_WEEK_ZH[rule["wd"]],
+                  "Every %s" % REPEAT_WEEK_EN[rule["wd"]])
+    if rule["kind"] == "month_day":
+        return tr("每月%d号" % rule["day"], "Day %d" % rule["day"])
+    if rule["days"] == 1:
+        return tr("每天", "Daily")
+    return tr("每%d天" % rule["days"], "Every %d days" % rule["days"])
+
+
+def parse_repeat_text(text):
+    """把「每周三 9:00 / 每月5号 18:30 / 每10天 / 每天」读成规则；认不出返回 None。
+
+    只认下面这几种写法，别的一律 None（绝不猜）：时刻可省，省了按 REPEAT_DEFAULT_HH。
+    这是**唯一**的「人话 → 规则」入口，输入框后缀和右键对话框都走它。
+    """
+    raw = "".join(str(text or "").split()).replace("星期", "周")
+    if not raw:
+        return None
+    hh, mm = REPEAT_DEFAULT_HH, 0
+    match = REPEAT_TEXT_TIME_RE.search(raw)
+    if match:
+        hh, mm = int(match.group(1)), int(match.group(2))
+        raw = raw[:match.start()] + raw[match.end():]
+    if not raw:
+        return None
+    if raw in ("每天", "每日", "天天"):
+        return make_repeat("interval", days=1, base="plan", hh=hh, mm=mm)
+    match = re.fullmatch(r"每?周([一二三四五六日天])", raw)
+    if match:
+        return make_repeat("weekly", wd=REPEAT_WEEK_CHARS[match.group(1)],
+                           hh=hh, mm=mm)
+    match = re.fullmatch(r"每?月?(\d{1,2})[号日]", raw)
+    if match:
+        return make_repeat("month_day", day=int(match.group(1)), hh=hh, mm=mm)
+    match = re.fullmatch(r"每(?:隔)?(\d{1,3})天", raw)
+    if match:
+        return make_repeat("interval", days=int(match.group(1)), base="done",
+                           hh=hh, mm=mm)
+    match = re.fullmatch(r"每(?:隔)?(\d{1,2})周", raw)
+    if match:
+        return make_repeat("interval", days=7 * int(match.group(1)), base="done",
+                           hh=hh, mm=mm)
+    return None
+
+
+def parse_quick_spec(text, now=None):
+    """从一行文字末尾摘出 ``@时间`` / ``@周期``，返回 (正文, 周期规则, 提醒时间戳)。
+
+    只认**末尾连续**的 @token（最多 2 个：一个周期 + 一个时刻），其余 @token 原样留着
+    —— 所以 ``@电话`` 还是标签，``@每周三 9:00`` 才是周期。
+
+    **周期关键词一律以「每」开头**（``@每周三`` / ``@每月5号`` / ``@每10天``）。这样
+    ``@周三`` 这种「周几当标签」的写法不会被误判成周期 —— 输入框里没有"猜"的余地，
+    认不出就当标签。对话框（右键「设重复」）不受这条限制，那边本来就是"要设重复"的语境。
+    周期给了、时刻没给：提醒就取它的第一期（「设了周期就该会响」）。
+    """
+    words = str(text or "").split()
+    # 「@每周三 9:00」这种中间带空格的写法：末尾是裸 HH:MM，前一个 token 是 @每…
+    # 只在这两块都认得出来时才成立 —— 单独一个裸 9:00 结尾仍按普通文字处理。
+    if len(words) >= 2 and REPEAT_TEXT_TIME_RE.fullmatch(words[-1]) \
+            and words[-2].startswith(QUICK_SPEC_MARK):
+        head = words[-2][len(QUICK_SPEC_MARK):]
+        if head.startswith(QUICK_REPEAT_HEAD):
+            candidate = parse_repeat_text(head)
+            when = parse_remind_time(words[-1], now)
+            if candidate is not None and when is not None:
+                return " ".join(words[:-2]), candidate, when
+    rule, remind, taken = None, None, 0
+    for index in range(len(words) - 1, -1, -1):
+        token = words[index]
+        if taken >= 2 or not token.startswith(QUICK_SPEC_MARK) or len(token) < 2:
+            break
+        body = token[len(QUICK_SPEC_MARK):]
+        if rule is None and body.startswith(QUICK_REPEAT_HEAD):
+            candidate = parse_repeat_text(body)
+            if candidate is not None:
+                rule, taken = candidate, taken + 1
+                continue
+        if remind is None:
+            candidate = parse_remind_time(body, now)
+            if candidate is not None:
+                remind, taken = candidate, taken + 1
+                continue
+        break
+    if not taken:
+        return str(text or ""), None, None
+    if remind is None and rule is not None:
+        remind = repeat_next(rule, now if now is not None else time.time())
+    return " ".join(words[:len(words) - taken]), rule, remind
+
+
+def check_repeat_store(problems, temp_dir):
+    """周期任务在**存储层**的断言：落盘、滚动、误触守卫、导出导入、快速后缀。
+
+    和 check_repeat_rules 一样不碰 GTK —— 规则和存储两层都能在没装 GTK 的机器上单独验。
+    """
+    rep_path = os.path.join(temp_dir, "repeat.json")
+    rep_store = Store(rep_path)
+    meeting = rep_store.add("每周例会")
+    if meeting is None or meeting.get("repeat") is not None:
+        problems.append("新条目默认不该带周期规则")
+    weekly = make_repeat("weekly", wd=2)
+    rep_store.set_repeat(meeting["id"], weekly)
+    if rep_store.items[0].get("repeat") != weekly:
+        problems.append("set_repeat 没把规则写进条目")
+    if not rep_store.items[0].get("series"):
+        problems.append("周期条目没有 series 标识")
+    first_round = rep_store.items[0].get("remind_at")
+    if not first_round:
+        problems.append("设了周期之后应把提醒推到下一期")
+    if Store(rep_path).items[0].get("repeat") != weekly:
+        problems.append("周期规则没有落盘")
+    # 勾掉这一期：当天就留在「已完成」区，只记下这一期 / 下期（不立刻滚）
+    before_archive = len(rep_store.archive)
+    rep_store.toggle(meeting["id"])
+    done_item = rep_store.items[0]
+    if rep_store.state_of(done_item) != STATE_DONE or not done_item.get("done"):
+        problems.append("周期条目勾完应先变成完成（当天落在完成区）")
+    if done_item.get("remind_at"):
+        problems.append("周期条目勾完这一期不该继续提醒")
+    info = rep_store.repeat_done_of(done_item)
+    if not info:
+        problems.append("周期条目勾完没有记下下一期时间")
+    elif info.get("plan") != first_round:
+        problems.append("repeat_done.plan 应是这一期的计划时刻: %r" % (info.get("plan"),))
+    second_round = info.get("next") if info else None
+    if not second_round or second_round <= (first_round or 0):
+        problems.append("下一期时间没有往后推: %r → %r" % (first_round, second_round))
+    if len(rep_store.archive) != before_archive:
+        problems.append("刚勾完就写归档了（应等次日翻期时再留快照）")
+    if Store(rep_path).items[0].get("repeat_done") is None:
+        problems.append("repeat_done 没有落盘")
+    # 取消完成：这一期还没做，计划时刻要还原
+    rep_store.toggle(meeting["id"])
+    undo = rep_store.items[0]
+    if rep_store.state_of(undo) != STATE_TODO or undo.get("repeat_done"):
+        problems.append("取消完成没有把周期条目还原成未完成")
+    elif undo.get("remind_at") != first_round:
+        problems.append("取消完成没有把这一期的提醒时刻放回去")
+    # 再做完，然后模拟次日 00:00 的自动归档：不归档，翻到下一期
+    rep_store.toggle(meeting["id"])
+    moved = rep_store.archive_completed(now=time.time() + 24 * 3600)
+    if moved:
+        problems.append("周期条目次日不该被归档（moved=%d）" % moved)
+    rolled = rep_store.items[0]
+    if rep_store.state_of(rolled) != STATE_TODO or rolled.get("done"):
+        problems.append("次日没有翻回未完成（那样下一期不会提醒）")
+    elif rolled.get("remind_at") != second_round:
+        problems.append("次日翻期后提醒不是下一期: %r" % (rolled.get("remind_at"),))
+    if len(rep_store.archive) != before_archive + 1:
+        problems.append("翻期时没有在归档里留这一期的快照")
+    elif rep_store.archive[-1].get("reason") != "repeat":
+        problems.append("周期快照的归档原因应为 repeat")
+    elif rep_store.archive[-1].get("series") != rolled.get("series"):
+        problems.append("周期快照没带上 series")
+    # 再跑一次：已经不是完成了，不该再被自动归档动一下
+    if rep_store.archive_completed(now=time.time() + 48 * 3600) or \
+            rep_store.items[0].get("remind_at") != second_round:
+        problems.append("未完成的周期条目被次日归档改动了")
+    # A 方案：翻到下一期后先藏起来，到期（wake_due）才回到清单
+    if rep_store.items[0].get("wake_at") != second_round:
+        problems.append("翻期后没有设置 wake_at（A 方案要藏到下一期）")
+    elif not rep_store.is_asleep(rep_store.items[0], now=second_round - 60):
+        problems.append("没到下一期的周期条目应当被判定为「暂时不显示」")
+    if rep_store.is_asleep(rep_store.items[0], now=second_round + 1):
+        problems.append("到了下一期还判定为「不显示」（那样永远不回来）")
+    if not rep_store.wake_due(now=second_round + 1):
+        problems.append("到期的周期条目没有被放回清单")
+    elif rep_store.items[0].get("wake_at"):
+        problems.append("放回清单后 wake_at 没清掉")
+    # 导出 / 导入后周期与 series 都不能丢
+    rep_json = os.path.join(temp_dir, "repeat-export.json")
+    rep_store.export_json(rep_json)
+    rep_restore = Store(os.path.join(temp_dir, "repeat-restore.json"))
+    rep_restore.import_json(rep_json)
+    if rep_restore.items[0].get("repeat") != weekly:
+        problems.append("导出再导入后周期规则丢了")
+    if rep_restore.items[0].get("series") != rep_store.items[0].get("series"):
+        problems.append("导出再导入后 series 丢了")
+    # 停止重复：只清规则，条目和当前提醒都留着
+    rep_store.clear_repeat(meeting["id"])
+    if rep_store.items[0].get("repeat") is not None:
+        problems.append("clear_repeat 没清掉周期规则")
+    if not rep_store.items[0].get("remind_at"):
+        problems.append("停止重复不该把当前提醒一起清掉")
+
+    # 快速后缀：@时间 / @周期（认不出的 @ 仍是标签）
+    # 周期关键词一律「每」开头；不带「每」的 @周三 必须留在正文里（那是标签语义）
+    quick = parse_quick_spec("开周会 @每周三9:00")
+    if quick[0] != "开周会" or quick[1] is None or quick[2] is None:
+        problems.append("parse_quick_spec 没认出「@每周三9:00」: %r" % (quick,))
+    quick = parse_quick_spec("开周会 @周三9:00")
+    if quick[1] is not None or quick[0] != "开周会 @周三9:00":
+        problems.append("不带「每」的 @周三 不该被当成周期: %r" % (quick,))
+    quick = parse_quick_spec("开周会 @每周三 9:00")   # 中间带空格也认
+    if quick[0] != "开周会" or quick[1] is None or quick[2] is None:
+        problems.append("「@每周三 9:00」（带空格）没认出来: %r" % (quick,))
+    quick = parse_quick_spec("买菜 @18:30")
+    if quick[0] != "买菜" or quick[1] is not None or quick[2] is None:
+        problems.append("parse_quick_spec 没把「@18:30」当提醒: %r" % (quick,))
+    quick = parse_quick_spec("问老王 @电话")
+    if quick[0] != "问老王 @电话" or quick[1] is not None or quick[2] is not None:
+        problems.append("认不出的 @token 不该被吃掉: %r" % (quick,))
+    quick = parse_quick_spec("开会 18:30")
+    if quick[0] != "开会 18:30" or quick[1] is not None or quick[2] is not None:
+        problems.append("没有 @ 前缀的结尾不该被当成提醒: %r" % (quick,))
+    quick = parse_quick_spec("写月度总结 @每月5号18:00")
+    if quick[1] is None or quick[1].get("kind") != "month_day":
+        problems.append("parse_quick_spec 没认出「@每月5号」: %r" % (quick,))
+    add_store = Store(os.path.join(temp_dir, "quick.json"))
+    made = add_store.add("开周会 @每周三9:00")
+    if made is None or made["text"] != "开周会":
+        problems.append("add 没把 @周期 从正文里摘掉: %r"
+                        % (made and made["text"],))
+    elif made.get("repeat") is None or not made.get("remind_at"):
+        problems.append("add 没把 @周期 变成规则 + 提醒")
+    if add_store.add("问老王 @电话")["tags"] != ["电话"]:
+        problems.append("@电话 仍然应该是标签")
+    raw_item = add_store.add("开会时间 @每周三9:00", quick=False)
+    if raw_item["repeat"] is not None:
+        problems.append("quick=False（导入原文）不该把 @每周三 变成周期")
+
+    for text, kind in (("每周三 9:00", "weekly"), ("周三", "weekly"),
+                       ("每月5号", "month_day"), ("5号18:30", "month_day"),
+                       ("每10天", "interval"), ("每隔10天", "interval"),
+                       ("每2周", "interval"), ("每天", "interval")):
+        rule = parse_repeat_text(text)
+        if rule is None or rule.get("kind") != kind:
+            problems.append("parse_repeat_text 没认出「%s」: %r" % (text, rule))
+    for text in ("随便写", "", "每周", "每0天", "9:00"):
+        if parse_repeat_text(text) is not None:
+            problems.append("parse_repeat_text 不该认出「%s」" % (text,))
+
+
+def check_repeat_rules(problems):
+    """周期规则的断言（纯函数，不需要 GTK —— 单独拆出来就能在没装 GTK 的机器上跑）。
+
+    基准写死「2026-12-01 09:00（周二）」，其余按相对量算，不依赖运行时刻。
+    """
+    def at(year, month, day, hh=9, mm=0):
+        return time.mktime((year, month, day, hh, mm, 0, 0, 0, -1))
+
+    def show(value):
+        return "<None>" if value is None else time.strftime(
+            "%Y-%m-%d %a %H:%M", time.localtime(value))
+
+    def same(label, got, want):
+        if got is None or abs(got - want) > 1:      # mktime 往返允许 <1 秒误差
+            problems.append("周期规则「%s」得到 %s，应为 %s"
+                            % (label, show(got), show(want)))
+
+    start = at(2026, 12, 1)                     # 周二
+    week_wed = make_repeat("weekly", wd=2)
+    month_5 = make_repeat("month_day", day=5)
+    month_31 = make_repeat("month_day", day=31)
+    ten_plan = make_repeat("interval", days=10, base="plan")
+    ten_done = make_repeat("interval", days=10, base="done")
+    rules_ok = all(rule is not None for rule in
+                   (week_wed, month_5, month_31, ten_plan, ten_done))
+
+    if not rules_ok:
+        problems.append("make_repeat 拒绝了合法规则，后面的周期断言跳过")
+    else:
+        same("每周三 第 1 期", repeat_next(week_wed, start), at(2026, 12, 2))
+        same("每月 5 号 第 1 期", repeat_next(month_5, start), at(2026, 12, 5))
+        same("每隔 10 天 第 1 期", repeat_next(ten_plan, start), at(2026, 12, 11))
+
+        # 1) 日历型落点稳定：连排 6 期，周几 / 日号不许变
+        cursor = start
+        for index in range(6):
+            cursor = repeat_next(week_wed, cursor)
+            if cursor is None or time.localtime(cursor).tm_wday != 2:
+                problems.append("每周三 第 %d 期不在周三: %s" % (index + 1, show(cursor)))
+                break
+        cursor = start
+        for index in range(6):
+            cursor = repeat_next(month_5, cursor)
+            if cursor is None or time.localtime(cursor).tm_mday != 5:
+                problems.append("每月 5 号 第 %d 期不在 5 号: %s"
+                                % (index + 1, show(cursor)))
+                break
+        # 间隔型落点是漂的：10 天正好把周几往前挪 3 天
+        first = repeat_next(ten_plan, start)
+        second = repeat_next(ten_plan, first)
+        if first and second and \
+                time.localtime(first).tm_wday == time.localtime(second).tm_wday:
+            problems.append("每隔 10 天 的落点不该固定在周几")
+
+        # 2) 拖延：日历型不受影响，间隔型整体顺延（基准是唯一开关）
+        plan, done_at = at(2026, 12, 17), at(2026, 12, 19, 20, 0)
+        same("每周三 拖到 12-19 完成后的下一期",
+             repeat_next(week_wed, plan, completed=done_at), at(2026, 12, 23))
+        same("每隔 10 天 按计划日",
+             repeat_next(ten_plan, plan, completed=done_at), at(2026, 12, 27))
+        same("每隔 10 天 按完成日",
+             repeat_next(ten_done, plan, completed=done_at), at(2026, 12, 29))
+
+        # 3) 漏期补报：只补最近一期，中间的不堆积
+        stuck, now = at(2026, 11, 4), at(2026, 12, 15, 10, 0)
+        same("每周三 漏 6 期后补报", repeat_catch_up(week_wed, stuck, now),
+             at(2026, 12, 16))
+        same("每隔 10 天 漏 5 期后补报", repeat_catch_up(ten_plan, stuck, now),
+             at(2026, 12, 24))
+
+        # 4) 月末夹紧：5 号永远不用夹，31 号必须夹
+        same("每月 5 号 在 2 月", repeat_next(month_5, at(2027, 1, 31)),
+             at(2027, 2, 5))
+        same("每月 31 号 在 2 月", repeat_next(month_31, at(2027, 1, 31)),
+             at(2027, 2, 28))
+        same("每月 31 号 在闰年 2 月", repeat_next(month_31, at(2028, 1, 31)),
+             at(2028, 2, 29))
+        same("每月 31 号 在 4 月", repeat_next(month_31, at(2027, 3, 31)),
+             at(2027, 4, 30))
+
+        # 5) 严格递增 + 标签
+        if not repeat_next(week_wed, start) > start:
+            problems.append("周期规则推出的下一期必须严格晚于上一期")
+        if repeat_label(week_wed) != tr("每周三 09:00", "Every Wed 09:00"):
+            problems.append("每周三 的标签不对: %r" % (repeat_label(week_wed),))
+        if repeat_label(month_5) != tr("每月 5 号 09:00", "Monthly on 5 09:00"):
+            problems.append("每月 5 号 的标签不对: %r" % (repeat_label(month_5),))
+        if repeat_label(ten_done) != tr("每隔 10 天 09:00", "Every 10 days 09:00"):
+            problems.append("每隔 10 天 的标签不对: %r" % (repeat_label(ten_done),))
+
+    # 6) 坏数据一律当「没有周期」，不许抛异常（老数据没有 repeat 字段）
+    for bad_kind, bad_fields in (("weekly", {"wd": 7}), ("weekly", {"wd": -1}),
+                                 ("weekly", {"hh": 24}), ("month_day", {"day": 0}),
+                                 ("month_day", {"day": 32}),
+                                 ("interval", {"days": 0}),
+                                 ("interval", {"days": REPEAT_INTERVAL_MAX + 1}),
+                                 ("nope", {})):
+        if make_repeat(bad_kind, **bad_fields) is not None:
+            problems.append("坏周期规则应当被拒绝: %r"
+                            % ((bad_kind, bad_fields),))
+    for rubbish in (None, {}, [], "每周三", {"kind": "weekly", "wd": "x"}):
+        if repeat_parse(rubbish) is not None:
+            problems.append("坏数据应当读成「没有周期」: %r" % (rubbish,))
+        if repeat_next(rubbish, start) is not None:
+            problems.append("坏数据不该推出下一期: %r" % (rubbish,))
 
 
 class _XKeyEvent(ctypes.Structure):
@@ -1194,12 +1706,16 @@ class Store(object):
     def __init__(self, path):
         self.path = path
         self.items = []
+        # 主题：没有存过选择时按环境变量当初始默认（缺省 dark），与旧版行为一致
+        start_theme = os.environ.get("DESKTOP_TODO_THEME", "dark").strip().lower()
+        if start_theme not in ("dark", "light", "system"):
+            start_theme = "dark"
         # topmost 默认关闭：不置顶，就不会一直挡在其他窗口前面。
         # 需要时在右键菜单里勾「始终置顶」，勾选状态会被记住。
         self.ui = {"x": None, "y": None, "collapsed": False, "alpha": 0.94,
                    "topmost": False, "hotkey": HOTKEY_DEFAULT,
                    "width": None, "height": None, "done_collapsed": False,
-                   "sound": True,
+                   "sound": True, "theme": start_theme,
                    # 只表示「用户对开机自启表过态」：关掉后不再被默认打开（v0.5.1）
                    "autostart_decided": False,
                    # 首次启动引导（v0.5.2）：只写进 todos.json 的 ui，不新增文件、不联网
@@ -1295,6 +1811,11 @@ class Store(object):
                     "today": bool(entry.get("today")),
                     "created": float(entry.get("created") or time.time()),
                     "remind_at": self._load_remind_at(entry),
+                    "fired_plan": self._load_remind_at(entry, "fired_plan"),
+                    "repeat": repeat_parse(entry.get("repeat")),
+                    "series": self._load_series(entry),
+                    "repeat_done": self._load_repeat_done(entry),
+                    "wake_at": self._load_remind_at(entry, "wake_at"),
                 })
         if self.items:
             self._next_id = max(item["id"] for item in self.items) + 1
@@ -1315,6 +1836,10 @@ class Store(object):
                 self.ui["topmost"] = ui["topmost"]
             if isinstance(ui.get("sound"), bool):
                 self.ui["sound"] = ui["sound"]
+            theme = ui.get("theme")
+            if isinstance(theme, str) and theme.strip().lower() in \
+                    ("dark", "light", "system"):
+                self.ui["theme"] = theme.strip().lower()
             if isinstance(ui.get("autostart_decided"), bool):
                 self.ui["autostart_decided"] = ui["autostart_decided"]
             if isinstance(ui.get("tour_done"), bool):
@@ -1406,7 +1931,8 @@ class Store(object):
     def export_csv(self, path):
         """导出条目为 CSV（供表格查看，不用于恢复）；返回行数。"""
         fields = ["id", "text", "state", "priority", "today", "tags",
-                  "steps_done", "steps_total", "created", "done_at", "remind_at"]
+                  "steps_done", "steps_total", "created", "done_at", "remind_at",
+                  "repeat"]
         with open(path, "w", encoding="utf-8-sig", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(fields)
@@ -1423,6 +1949,7 @@ class Store(object):
                     _fmt_ts(item.get("created")),
                     _fmt_ts(item.get("done_at")),
                     _fmt_ts(item.get("remind_at")),
+                    repeat_label(item.get("repeat")),
                 ])
         return len(self.items)
 
@@ -1446,7 +1973,7 @@ class Store(object):
             raise ValueError("文件里没有可导入的条目")
         added = 0
         for entry in entries:
-            item = self.add(entry["text"])
+            item = self.add(entry["text"], quick=False)
             if item is None:
                 continue
             added += 1
@@ -1460,30 +1987,50 @@ class Store(object):
         return added
 
     # ---- 条目操作 ----
-    def add(self, text):
-        """新增一条（插到最前）；空文本返回 None。"""
+    def add(self, text, quick=True):
+        """新增一条（插到最前）；空文本返回 None。
+
+        ``quick=True``（输入框那条路）先摘掉末尾的 ``@时间`` / ``@周期`` 后缀；
+        导入 / ``--add`` 传进来的原文用 ``quick=False``，免得把正文里的 @周三 变成周期。
+        """
+        rule, remind = None, None
+        if quick:
+            text, rule, remind = parse_quick_spec(text)
         text, tags = self.parse_tags(text)
         if not text:
             return None
         item = {"id": self._next_id, "text": text, "steps": [], "tags": tags,
                 "done": False,
                 "state": STATE_TODO, "priority": PRIORITY_NONE, "today": False,
-                "done_at": None, "created": time.time(), "remind_at": None}
+                "done_at": None, "created": time.time(), "remind_at": remind,
+                "fired_plan": None, "repeat": rule,
+                "series": "s%d" % self._next_id if rule is not None else None}
         self._next_id += 1
         self.items.insert(0, item)
         self.save()
         return item
 
     def _set_state(self, item, state):
-        """统一改状态：state 为准，done 跟着同步，然后落盘。"""
+        """统一改状态：state 为准，done 跟着同步，然后落盘。
+
+        带周期的一条被勾成完成时**不立刻滚动**：它就留在「已完成」区当天可见，
+        同时把「这一期的计划时刻 / 下一期时刻」记进 ``repeat_done``。
+        真正翻到下一期由 ``reset_repeat_instance()`` 做，触发点是次日 00:00 的
+        自动归档 / 「归档已完成」——也就是「当天看得到，第二天回未完成，下期再提醒」。
+        """
         item["state"] = state
         item["done"] = state == STATE_DONE
         if state == STATE_DONE:
             if not item.get("done_at"):
                 item["done_at"] = time.time()      # 记下"什么时候完成的"
-            item["remind_at"] = None               # 做完了就别再提醒了
+            if self.repeat_of(item) is not None:
+                self._mark_repeat_done(item)       # 周期条目：只记下这一期和下期
+            else:
+                item["remind_at"] = None           # 普通条目：做完了就别再提醒了
         else:
             item["done_at"] = None                 # 又变回没完成了
+            if item.get("repeat_done"):
+                self._undo_repeat_done(item)       # 取消完成：这一期还没做，时间还原
         self.save()
         return item
 
@@ -1494,6 +2041,134 @@ class Store(object):
                 state = item.get("state", STATE_DONE if item["done"] else STATE_TODO)
                 return self._set_state(
                     item, STATE_TODO if state == STATE_DONE else STATE_DONE)
+        return None
+
+    # ---- 周期任务（完成一期 / 翻到下一期 / 设周期）----
+    def repeat_of(self, item):
+        """取一条的周期规则（老数据没这个字段、坏数据 → None）。"""
+        return repeat_parse((item or {}).get("repeat"))
+
+    def repeat_done_of(self, item):
+        """这一期是「刚勾完、还没翻到下一期」的话，返回 {plan, next, at}；否则 None。"""
+        return self._load_repeat_done(item)
+
+    def _mark_repeat_done(self, item, now=None):
+        """勾成完成的瞬间：只记下这一期的计划时刻和下一期时刻，不动状态。"""
+        rule = self.repeat_of(item)
+        if rule is None:
+            return None
+        now = time.time() if now is None else now
+        plan = item.get("fired_plan") or item.get("remind_at") or now
+        nxt = repeat_next(rule, plan, completed=now)
+        if nxt is None:
+            item["remind_at"] = None
+            return None
+        item["repeat_done"] = {"plan": float(plan), "next": float(nxt), "at": now}
+        item["remind_at"] = None        # 这一期做完了不响；下期时间存在 repeat_done 里
+        item["fired_plan"] = None
+        return nxt
+
+    def _undo_repeat_done(self, item):
+        """取消完成：把这一期的提醒时刻放回去，用户又能看到 / 改它。"""
+        done = self._load_repeat_done(item)
+        item["repeat_done"] = None
+        if done and done.get("plan"):
+            item["remind_at"] = done["plan"]
+        return item
+
+    def reset_repeat_instance(self, item, now=None):
+        """把「已完成的一期」翻成下一期：留归档快照 → 条目回未完成 → 提醒落到下期。
+
+        由 ``archive_completed`` / ``clear_done`` 在跨天时调用。返回下一期时间戳；
+        不是「刚做完的周期条目」时返回 None（调用方按普通归档处理）。
+        子步骤勾选跟着清零 —— 「每周例会」的清单每期都得重新过一遍。
+        """
+        rule = self.repeat_of(item)
+        done = self._load_repeat_done(item)
+        if rule is None or done is None:
+            return None
+        now = time.time() if now is None else now
+        nxt = done.get("next")
+        if not nxt:
+            return None
+        snapshot = dict(item)
+        snapshot["steps"] = [dict(step) for step in self.steps_of(item)]
+        snapshot["state"] = STATE_DONE
+        snapshot["done"] = True
+        snapshot["done_at"] = done.get("at") or now
+        snapshot["remind_at"] = done.get("plan")
+        snapshot["repeat_done"] = None
+        self.archive.append({"item": snapshot, "archived_at": now,
+                             "reason": "repeat", "index": None,
+                             "series": item.get("series")})
+        self._trim_archive()
+        if nxt <= now:                   # 中间漏了一期以上：只推到最近的一期，不累积
+            caught = repeat_catch_up(rule, done.get("plan") or nxt, now)
+            if caught:
+                nxt = caught
+        item["state"] = STATE_TODO
+        item["done"] = False
+        item["done_at"] = None
+        item["remind_at"] = nxt
+        item["fired_plan"] = None
+        item["repeat_done"] = None
+        item["steps"] = [dict(step, done=False) for step in self.steps_of(item)]
+        # A 方案（2026-12-14 用户定）：翻到下一期后**先藏起来**，到期才回到清单。
+        # 藏的是「还没到时候」，所以 wake_at = 下一期；到点由 wake_due() 放出来。
+        item["wake_at"] = nxt
+        return nxt
+
+    def is_asleep(self, item, now=None):
+        """这条周期任务是不是「还没到下一期」而暂时不显示。"""
+        wake_at = item.get("wake_at")
+        if not wake_at:
+            return False
+        now = time.time() if now is None else now
+        return wake_at > now
+
+    def wake_due(self, now=None):
+        """把到期的 wake_at 清掉（条目重新回到清单）；返回是否真的放出来过。"""
+        now = time.time() if now is None else now
+        woke = False
+        for item in self.items:
+            wake_at = item.get("wake_at")
+            if wake_at and wake_at <= now:
+                item["wake_at"] = None
+                woke = True
+        if woke:
+            self.save()
+        return woke
+
+    def set_repeat(self, item_id, rule, now=None):
+        """设 / 改周期，并把提醒推到下一期（周期本身就是提醒节奏）。
+
+        规则不合规时等同于「停止重复」，一律不写坏数据。返回 (条目, 下一期时间戳)。
+        """
+        for item in self.items:
+            if item["id"] == item_id:
+                rule = repeat_parse(rule)
+                item["repeat"] = rule
+                if rule is None:
+                    self.save()
+                    return item, None
+                if not item.get("series"):
+                    item["series"] = "s%d" % item["id"]
+                now = time.time() if now is None else now
+                nxt = repeat_next(rule, now)
+                if nxt is not None:
+                    item["remind_at"] = nxt
+                    item["fired_plan"] = None
+                self.save()
+                return item, nxt
+        return None, None
+
+    def clear_repeat(self, item_id):
+        """停止重复：只清规则 —— 条目、当前提醒、series 都留着（归档里那串还在）。"""
+        for item in self.items:
+            if item["id"] == item_id:
+                item["repeat"] = None
+                self.save()
+                return item
         return None
 
     def toggle_waiting(self, item_id):
@@ -1560,13 +2235,38 @@ class Store(object):
         return cleaned, tags
 
     @staticmethod
-    def _load_remind_at(entry):
-        """读到提醒时间（epoch 秒）；坏数据 / 老数据一律当「没设提醒」。"""
+    def _load_remind_at(entry, key="remind_at"):
+        """读到时间戳（epoch 秒）；坏数据 / 老数据一律当「没有」。"""
         try:
-            value = float(entry.get("remind_at"))
+            value = float(entry.get(key))
         except (TypeError, ValueError):
             return None
         return value if value > 0 else None
+
+    @staticmethod
+    def _load_series(entry):
+        """同一串周期任务的系列 id；老数据没有就是单个孤例（None）。"""
+        value = entry.get("series")
+        return value if isinstance(value, str) and value.strip() else None
+
+    @staticmethod
+    def _load_repeat_done(entry):
+        """读「刚做完、还没翻到下一期」那条记录；坏数据一律当没有（None）。"""
+        raw = (entry or {}).get("repeat_done")
+        if not isinstance(raw, dict):
+            return None
+        try:
+            plan = float(raw.get("plan"))
+            nxt = float(raw.get("next"))
+        except (TypeError, ValueError):
+            return None
+        if plan <= 0 or nxt <= 0:
+            return None
+        try:
+            at = float(raw.get("at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        return {"plan": plan, "next": nxt, "at": at if at > 0 else None}
 
     @staticmethod
     def tags_of(item):
@@ -1893,6 +2593,8 @@ class Store(object):
         """把「今天 00:00 之前完成」的条目挪进归档；返回挪了几条。
 
         今天完成的还留着（当天能看到），过了 00:00 再看就不显示了。
+        带周期的一条**不归档**，而是翻到下一期（回未完成、提醒落到下期）——
+        归档里仍留一份这一期的快照。
         """
         now = time.time() if now is None else now
         boundary = self.day_start(now)
@@ -1900,11 +2602,12 @@ class Store(object):
         for item in self.items:
             done_at = item.get("done_at")
             if item.get("state") == STATE_DONE and done_at and done_at < boundary:
-                moved.append(item)
+                if self.reset_repeat_instance(item, now) is not None:
+                    keep.append(item)          # 周期条目：翻到下一期，留在清单里
+                else:
+                    moved.append(item)
             else:
                 keep.append(item)
-        if not moved:
-            return 0
         for item in moved:
             self._archive_item(item, "done", now)
         self.items = keep
@@ -1913,22 +2616,31 @@ class Store(object):
 
     def archive_stats(self):
         """归档条数（按原因分开数）。"""
-        counts = {"done": 0, "cleared": 0, "deleted": 0}
+        counts = {"done": 0, "cleared": 0, "deleted": 0, "repeat": 0}
         for record in self.archive:
             counts[record.get("reason") or "done"] = \
                 counts.get(record.get("reason") or "done", 0) + 1
         return len(self.archive), counts
 
-    def clear_done(self):
-        before = len(self.items)
-        moved = [item for item in self.items if item["done"]]
-        self.items = [item for item in self.items if not item["done"]]
+    def clear_done(self, now=None):
+        """「归档已完成」按钮：普通条目进归档；周期条目翻到下一期、留在清单里。"""
+        now = time.time() if now is None else now
+        keep, moved = [], []
+        for item in self.items:
+            if self.state_of(item) == STATE_DONE:
+                if self.reset_repeat_instance(item, now) is not None:
+                    keep.append(item)
+                else:
+                    moved.append(item)
+            else:
+                keep.append(item)
+        changed = len(moved) or len(keep) != len(self.items)
         for item in moved:
-            self._archive_item(item, "cleared")      # 归档，不再真删
-        if len(self.items) != before:
+            self._archive_item(item, "cleared", now)  # 归档，不再真删
+        self.items = keep
+        if changed:
             self.save()
-            return before - len(self.items)
-        return 0
+        return len(moved)
 
     def remaining(self, items=None):
         """还没完成的条数（等待中算没完成 —— 事情确实还没了）。items 给子集时就只数子集。"""
@@ -1955,10 +2667,23 @@ class Store(object):
 #   * 窗口缩放只重排（GTK 自己重排 + 调列表上限），不重建任何控件。
 # --------------------------------------------------------------------------- #
 
-# 主题：默认深色（Adwaita dark），DESKTOP_TODO_THEME=light 跟随浅色。
+# 主题：默认深色（Adwaita dark）；dark / light / system 三档存在 ui.theme 里，
+# 标题栏右键菜单「主题」可随时切（v0.5.3）。DESKTOP_TODO_THEME 只在还没有存过
+# 选择时当初始默认（老数据没有 ui.theme）。
 # 颜色一律用 GTK 主题的命名色（@theme_* / @borders / @warning_color…），
 # 所以系统换主题/强调色时本挂件自动跟着变，不写死色值。
+_THEME_CHOICES = ("dark", "light", "system")
 _THEME_NAME = os.environ.get("DESKTOP_TODO_THEME", "dark").strip().lower()
+
+
+def _norm_theme(name):
+    """把主题取值收成 dark / light / system；认不出返回 None。"""
+    value = str(name or "").strip().lower()
+    return value if value in _THEME_CHOICES else None
+
+
+if _norm_theme(_THEME_NAME) is None:
+    _THEME_NAME = "dark"
 
 _CSS = """
 window { background-color: transparent; }
@@ -1974,7 +2699,9 @@ window { background-color: transparent; }
 /* 折叠态单行 header：标题和计数并排，整体压到 ~34px 高 */
 .title-compact { color: @theme_fg_color; font-size: 13pt; font-weight: bold; }
 .count-compact { color: alpha(@theme_fg_color, 0.55); font-size: 9pt; }
+.alert-compact { color: @warning_color; font-size: 9.5pt; font-weight: bold; }
 .compact .iconbtn { min-width: 16px; min-height: 16px; padding: 2px; }
+.compact button.linkbtn { padding: 1px 4px; min-height: 14px; }
 
 .iconbtn {
   background: transparent; background-image: none; border: none;
@@ -2032,11 +2759,16 @@ button.chip.on {
 .meta { color: alpha(@theme_fg_color, 0.52); font-size: 9pt; }
 .meta-strong { color: alpha(@theme_fg_color, 0.72); font-size: 9pt; }
 .badge { border-radius: 4px; padding: 0px 5px; font-size: 8.5pt; }
-.badge.hi { background-color: alpha(@error_color, 0.18); color: @error_color; }
-.badge.mid { background-color: alpha(@warning_color, 0.18); color: @warning_color; }
+/* 优先级徽标只给字上色、不加底色：之前「红底 + 红字」在同色背景下几乎看不见（2026-12-14 修） */
+.badge.hi { color: @error_color; }
+.badge.mid { color: @warning_color; }
 .badge.today {
   background-color: alpha(@theme_selected_bg_color, 0.18);
   color: @theme_selected_bg_color;
+}
+.badge.rep {
+  background-color: alpha(@theme_fg_color, 0.10);
+  color: alpha(@theme_fg_color, 0.62);
 }
 
 .step { color: alpha(@theme_fg_color, 0.72); font-size: 9.5pt; }
@@ -2080,47 +2812,77 @@ separator { background-color: alpha(@theme_fg_color, 0.12); min-height: 1px; }
 """
 
 
-def install_css():
-    """把界面样式挂到默认屏幕上（应用级优先级，只挂一次）。
+_CSS_INSTALLED = False
+_SYSTEM_THEME_NAME = None       # 第一次改主题前记下的系统主题名；切回「跟随系统」要还原
 
-    主题口径（用户 2026-10-28 选 B：GNOME / Adwaita 原生）：
-      * DESKTOP_TODO_THEME 缺省 dark → 本进程用 Adwaita 深色；
-      * =light → Adwaita 浅色；
-      * =system → 不动主题，跟随系统（本机是 deepin 主题）并读取系统深浅色偏好。
-    只在**本进程**内切主题，不改用户的系统设置。
+
+def _system_prefers_dark(settings):
+    """「跟随系统」的判断：优先 GNOME color-scheme，UOS 20 没有该键就退回主题名。"""
+    try:
+        import gi as _gi
+        _gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+        source = Gio.SettingsSchemaSource.get_default()
+        schema = source.lookup("org.gnome.desktop.interface", True) \
+            if source is not None else None
+        # 对不存在的键调 get_string 是 g_error（直接 abort 进程），必须先 has_key
+        if schema is not None and schema.has_key("color-scheme"):
+            prefs = Gio.Settings.new("org.gnome.desktop.interface")
+            return prefs.get_string("color-scheme") == "prefer-dark"
+    except Exception:
+        pass        # 非 GNOME 桌面 / 没有 Gio schema：下面按主题名判断
+    try:
+        return "dark" in str(settings.get_property("gtk-theme-name")).lower()
+    except Exception:
+        return False
+
+
+def apply_theme(name):
+    """在本进程内应用主题（dark / light / system），不改用户的系统设置。
+
+    口径（用户 2026-10-28 选 B：GNOME / Adwaita 原生，v0.5.3 加菜单切换）：
+      * dark  → Adwaita 深色；
+      * light → Adwaita 浅色；
+      * system → 还原系统主题名并读取系统深浅色偏好（本机是 deepin 主题）。
+    切换后由调用方重建 Palette 并 queue_draw（cairo 自绘用缓存的色板）。
     """
-    provider = Gtk.CssProvider()
-    provider.load_from_data(_CSS.encode("utf-8"))
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), provider,
-        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    global _THEME_NAME, _SYSTEM_THEME_NAME
+    choice = _norm_theme(name) or "dark"
+    _THEME_NAME = choice
     settings = Gtk.Settings.get_default()
     if settings is None:
         return
-    if _THEME_NAME == "system":
-        # 跟随系统：先看 color-scheme（GNOME 有，UOS 20 的 schema 里没有这个键），
-        # 没有就退回"主题名里带 dark"的判断。注意：对不存在的键调 get_string 是
-        # g_error（直接 abort 进程），所以必须先查 schema.has_key。
-        dark = False
+    if _SYSTEM_THEME_NAME is None:
         try:
-            import gi as _gi
-            _gi.require_version("Gio", "2.0")
-            from gi.repository import Gio
-            source = Gio.SettingsSchemaSource.get_default()
-            schema = source.lookup("org.gnome.desktop.interface", True) \
-                if source is not None else None
-            if schema is not None and schema.has_key("color-scheme"):
-                prefs = Gio.Settings.new("org.gnome.desktop.interface")
-                dark = prefs.get_string("color-scheme") == "prefer-dark"
-            else:
-                dark = "dark" in str(settings.get_property("gtk-theme-name")).lower()
+            _SYSTEM_THEME_NAME = settings.get_property("gtk-theme-name")
         except Exception:
-            dark = False
-        settings.set_property("gtk-application-prefer-dark-theme", dark)
+            _SYSTEM_THEME_NAME = ""
+    if choice == "system":
+        # 之前切深/浅时主题名被改成了 Adwaita；不还原的话「跟随系统」实际还是 Adwaita
+        if _SYSTEM_THEME_NAME:
+            settings.set_property("gtk-theme-name", _SYSTEM_THEME_NAME)
+        settings.set_property("gtk-application-prefer-dark-theme",
+                              _system_prefers_dark(settings))
     else:
         settings.set_property("gtk-theme-name", "Adwaita")
-        settings.set_property("gtk-application-prefer-dark-theme",
-                              _THEME_NAME != "light")
+        settings.set_property("gtk-application-prefer-dark-theme", choice == "dark")
+    try:
+        Gtk.StyleContext.reset_widgets(Gdk.Screen.get_default())
+    except Exception:
+        pass        # 个别老版本 GTK 没有这个静态方法；settings 变化仍会触发重算
+
+
+def install_css():
+    """把界面样式挂到默认屏幕上（应用级优先级，只挂一次），再应用当前主题。"""
+    global _CSS_INSTALLED
+    if not _CSS_INSTALLED:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        _CSS_INSTALLED = True
+    apply_theme(_THEME_NAME)
 
 
 class Palette(object):
@@ -2320,7 +3082,7 @@ class CheckMark(Gtk.DrawingArea):
 # 一行
 # --------------------------------------------------------------------------- #
 class Row(Gtk.EventBox):
-    """一条待办。点击=勾选、双击=改名、右键=菜单、按住拖=排序。"""
+    """一条待办。点圆圈=勾选、双击=改文字、右键=菜单、按住拖=排序。"""
 
     def __init__(self, app, item):
         super().__init__()
@@ -2425,6 +3187,27 @@ class Row(Gtk.EventBox):
                 label.get_style_context().add_class("badge")
                 label.get_style_context().add_class(extra)
                 self.meta.pack_start(label, False, False, 0)
+            elif kind == "repeat":
+                # 周期徽标可点：点开就是「设/改重复 / 停止重复」对话框，
+                # 让「怎么取消周期」这件事不用先猜右键。
+                # 不加 ↻ 之类符号前缀：字体覆盖不确定（UOS 与 WSL 的 fallback 不同），
+                # 徽标文字本身（每周三 / 每月5号 / 每10天）已经说清了，宁可不要字符。
+                label = Gtk.Label(label=text)
+                label.get_style_context().add_class("badge")
+                label.get_style_context().add_class("rep")
+                label.set_tooltip_text(tr("点击改周期 / 停止重复",
+                                          "Click to change or stop repeating"))
+                box = Gtk.EventBox()
+                box.set_visible_window(False)
+                box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+                box.add(label)
+                box.connect("button-press-event", self._on_repeat_click)
+                try:
+                    box.set_cursor(Gdk.Cursor.new_from_name(
+                        box.get_display(), "pointer"))
+                except Exception:
+                    pass                      # 没有指针主题就算了，不影响点击
+                self.meta.pack_start(box, False, False, 0)
             elif kind == "clock":
                 box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
                 image = icon_image("alarm-symbolic", 12)
@@ -2443,6 +3226,13 @@ class Row(Gtk.EventBox):
                 label.get_style_context().add_class("meta")
                 self.meta.pack_start(label, False, False, 0)
         self.meta.show_all()
+
+    def _on_repeat_click(self, _widget, event):
+        """点周期徽标：打开「设 / 改重复」（里面有「停止重复」）。"""
+        if event.button != 1:
+            return False
+        self.app.ask_repeat(self.item_id)
+        return True
 
     def _build_steps(self, item, done=False):
         for child in self.steps_box.get_children():
@@ -2507,16 +3297,12 @@ class Row(Gtk.EventBox):
             return True
         if event.button != 1:
             return False
-        # 编辑态：点别的行只收掉编辑，不顺手勾选（v0.2.5 的规矩）
+        # 编辑态：点别的行只收掉编辑，不顺手进另一条的编辑（v0.2.5 的规矩）
         if self.app.edit_open and self.app.editing_id not in (None, self.item_id):
             self.app.end_edit_all(save=True)
             return True
         if self.app.steps_edit_open and self.app.steps_edit_id != self.item_id:
             self.app.end_edit_all(save=True)
-            return True
-        # 双击（第二次按下）＝撤回第一次单击的勾选 + 改名，不再触发勾选
-        if self.app.is_double_click(self.item_id):
-            self.app.handle_double_click(self)
             return True
         self.app.row_pressed(self, event)
         return False
@@ -2732,7 +3518,10 @@ class Row(Gtk.EventBox):
 class TodoWindow(object):
     """桌面待办挂件面板（无边框、默认不置顶；条目可拖拽排序）。"""
 
-    REGROUP_DELAY_MS = 1200       # 状态变了多久之后把它归位（留出双击改名的窗口）
+    REGROUP_DELAY_MS = 1200       # 状态变了多久之后把它归位（连点几个圆圈时别在指针下抽走行）
+    REGROUP_ANIM_MS = 180         # 归位时「往下滑到位」的时长（0 = 不做动效）
+    REGROUP_ANIM_STEP_MS = 16     # 动效帧间隔（约 60fps）
+    REGROUP_ANIM_MAX = 56         # 一次最多滑这么多像素（更远就按这个算，别让它飞）
 
     def __init__(self, win, store, visible=True):
         self.win = win
@@ -2756,8 +3545,6 @@ class TodoWindow(object):
         self._edit_id = None
         self._steps_edit_id = None
         self._steps_active = 0
-        self._last_toggle = (None, 0.0)
-        self._last_click = (None, 0.0)
         # 标题栏拖动状态：必须先在 __init__ 里置空。否则窗口 map 之后、
         # 用户还没按下鼠标时收到一条 motion/release 事件就会 AttributeError。
         self._header_drag = None
@@ -2772,6 +3559,7 @@ class TodoWindow(object):
         self._archive_window = None
         self._alpha_dialog = None
         self._reminder_dialog = None
+        self._repeat_dialog = None
         self._row_menu = None
         self._resize_job = None
         self._applying_geometry = False
@@ -2787,6 +3575,9 @@ class TodoWindow(object):
         self._archived_day = None
 
         self._migrate_ui()
+        # 落盘的 ui.theme 优先（老数据没这个字段时 Store 已按环境变量/深色补上）
+        apply_theme(self.store.ui.get("theme") or _THEME_NAME)
+        self._theme_syncing = False
         self._build()
         self._apply_session_warn()
         self._restore_geometry()
@@ -3050,6 +3841,49 @@ class TodoWindow(object):
     def _make_palette(self):
         self.palette = Palette(self.win.get_style_context())
 
+    # ---- 主题切换（右键标题栏 → 主题，v0.5.3） ----
+    THEME_ITEMS = (("dark", "深色", "Dark"),
+                   ("light", "浅色", "Light"),
+                   ("system", "跟随系统", "Follow system"))
+
+    def _sync_theme_menu(self):
+        """让菜单里的单选状态跟着 ui.theme 走（不触发 set_theme，避免递归）。"""
+        items = getattr(self, "_theme_items", None)
+        if not items:
+            return
+        current = self.store.ui.get("theme") or "dark"
+        self._theme_syncing = True
+        try:
+            for key, item in items.items():
+                want = (key == current)
+                if item.get_active() != want:
+                    item.set_active(want)
+        finally:
+            self._theme_syncing = False
+
+    def _on_theme_toggled(self, item, key):
+        if getattr(self, "_theme_syncing", False):
+            return
+        if item.get_active():
+            self.set_theme(key)
+
+    def set_theme(self, name, save=True):
+        """切主题：dark / light / system；写 ui.theme、立刻生效、重建自绘色板。"""
+        choice = _norm_theme(name)
+        if choice is None:
+            return False
+        self.store.ui["theme"] = choice
+        apply_theme(choice)
+        if save:
+            self.store.save()
+        self._sync_theme_menu()
+        self._make_palette()        # cairo 自绘的勾选圆用缓存色板，必须重建
+        self.win.queue_draw()
+        if save:
+            label = dict((k, tr(zh, en)) for k, zh, en in self.THEME_ITEMS)[choice]
+            self.flash_hint(tr("主题：%s", "Theme: %s") % label)
+        return True
+
     def _build_header(self):
         self.header_event = Gtk.EventBox()
         self.header_event.set_visible_window(False)
@@ -3085,6 +3919,25 @@ class TodoWindow(object):
         self.compact_count = Gtk.Label(label="", xalign=0.0)
         self.compact_count.get_style_context().add_class("count-compact")
         self.compact_line.pack_start(self.compact_title, False, False, 0)
+        # 折叠态的到点提醒（v0.5.3）：金色「⏰ 标题」+「知道了」直接进单行标题栏，
+        # 不然 footer 在折叠时整个隐藏，到点要展开才看得见。默认不显示。
+        self.compact_alert = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.compact_alert.set_no_show_all(True)
+        self.compact_alert_label = Gtk.Label(label="", xalign=0.0)
+        self.compact_alert_label.get_style_context().add_class("alert-compact")
+        self.compact_alert_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.compact_alert_label.set_max_width_chars(18)
+        self.compact_alert_btn = Gtk.Button(label=tr("知道了", "Got it"))
+        self.compact_alert_btn.get_style_context().add_class("linkbtn")
+        self.compact_alert_btn.get_style_context().add_class("warn")
+        self.compact_alert_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.compact_alert_btn.set_no_show_all(True)
+        self.compact_alert_btn.connect("clicked", lambda _b: self.dismiss_alert())
+        self.compact_alert.pack_start(self.compact_alert_label, False, False, 0)
+        self.compact_alert.pack_start(self.compact_alert_btn, False, False, 0)
+        self.compact_alert_label.show()
+        self.compact_alert_btn.show()
+        self.compact_line.pack_start(self.compact_alert, False, False, 0)
         self.compact_line.pack_start(self.compact_count, False, False, 0)
         self.header.pack_start(self.compact_line, True, True, 0)
 
@@ -3253,6 +4106,23 @@ class TodoWindow(object):
         item = Gtk.MenuItem(label=tr("窗口透明度…", "Window opacity…"))
         item.connect("activate", lambda _i: self.open_alpha_dialog())
         self.window_menu.append(item)
+        # 主题：手动切深/浅/跟随系统（v0.5.3 测试反馈"改系统主题不管用"）
+        theme_item = Gtk.MenuItem(label=tr("主题", "Theme"))
+        theme_menu = Gtk.Menu()
+        self._theme_items = {}
+        group = None
+        for key, zh, en in self.THEME_ITEMS:
+            if group is None:
+                radio = Gtk.RadioMenuItem(label=tr(zh, en))
+                group = radio
+            else:
+                radio = Gtk.RadioMenuItem.new_with_label_from_widget(group, tr(zh, en))
+            radio.connect("toggled", self._on_theme_toggled, key)
+            self._theme_items[key] = radio
+            theme_menu.append(radio)
+        theme_item.set_submenu(theme_menu)
+        self.window_menu.append(theme_item)
+        self._sync_theme_menu()
         self._sound_item = Gtk.CheckMenuItem(label=tr("提醒声音", "Reminder sound"))
         self._sound_item.set_active(bool(self.store.ui.get("sound", True)))
         self._sound_item.connect("toggled", self._on_sound_toggled)
@@ -3273,6 +4143,9 @@ class TodoWindow(object):
     # ---- 数据/可见集 ----
     def _visible_items(self):
         items = self.store.items
+        # A 方案：还没到下一期的周期条目先不显示（wake_at 到期由 _remind_tick 放出）。
+        # 想提前看 / 改 / 停它们，去「查看归档」——那边把周期记录排在最前。
+        items = [item for item in items if not self.store.is_asleep(item)]
         if self.filter_tag:
             items = [item for item in items
                      if self.filter_tag in self.store.tags_of(item)]
@@ -3288,10 +4161,25 @@ class TodoWindow(object):
         return None
 
     def meta_specs(self, item, done=False):
-        """元信息行：时钟 + @标签 + 已/总步数 + 徽标（高/中/今天）+ 等待备注。"""
+        """元信息行：时钟 + 周期徽标 + @标签 + 已/总步数 + 徽标（高/中/今天）+ 等待备注。
+
+        周期条目在「已完成」区也带一行「下次 12-23」——当天就能看见这一期交掉了、
+        下一期什么时候回来，不用等到次日才知道它没丢。
+        """
         specs = []
         if not done and item.get("remind_at"):
             specs.append(("clock", format_remind_time(item["remind_at"]), None))
+        rule = self.store.repeat_of(item)
+        if done:
+            done_info = self.store.repeat_done_of(item)
+            if rule is not None and done_info is not None:
+                specs.append(("repeat", repeat_short_label(rule), None))
+                specs.append(("clock", tr("下次 %s", "next %s")
+                              % format_remind_time(done_info["next"]), None))
+            rule = None
+        if rule is not None:
+            # 「repeat」= 可点的徽标：点它直接打开「改重复 / 停止重复」，不用记右键
+            specs.append(("repeat", repeat_short_label(rule), None))
         for tag in self.store.tags_of(item):
             specs.append(("tag", "@" + tag, None))
         done_steps, total_steps = self.store.steps_progress(item)
@@ -3577,11 +4465,12 @@ class TodoWindow(object):
         else:
             today_done, today_total = self.store.today_stats()
             if today_total:
-                text = tr("今天 %d/%d · 拖动排序 · 双击改名",
-                          "Today %d/%d · drag to sort · double-click to rename") \
+                text = tr("今天 %d/%d · 拖动排序 · 双击条目改文字",
+                          "Today %d/%d · drag to sort · double-click to edit") \
                     % (today_done, today_total)
             else:
-                text = tr("拖动排序 · 双击改名", "Drag to sort · double-click to rename")
+                text = tr("拖动排序 · 双击条目改文字",
+                          "Drag to sort · double-click to edit")
         self.hint.set_text(text)
 
     def _update_footer(self):
@@ -3708,10 +4597,16 @@ class TodoWindow(object):
         item = self.store.toggle(item_id)
         if item is None:
             return
-        self._last_toggle = (item_id, time.time())
         self.redraw_row(item_id)
         self._update_footer()
         self.schedule_regroup()
+        done_info = self.store.repeat_done_of(item)
+        if done_info is not None and done_info.get("next"):
+            # 周期条目勾完这一期：说一句下一期什么时候。条目当天留在「已完成」区，
+            # 次日 00:00 由自动归档翻回未完成（不归档、不消失）。
+            self.flash_hint(tr("已完成本期，下次 %s",
+                               "Done for this round — next %s")
+                            % format_remind_time(done_info["next"]))
 
     def toggle_waiting_item(self, item_id):
         item = self.store.toggle_waiting(item_id)
@@ -3799,7 +4694,7 @@ class TodoWindow(object):
         self.store.save()
         self.render(keep_scroll=False)
 
-    # ---- 归位（延迟 1.2s，给双击改名让路） ----
+    # ---- 归位（延迟 1.2s：连点几个圆圈时，列表别在指针底下抽走行） ----
     def schedule_regroup(self):
         self._cancel_regroup()
         if self._edit_id is not None or self._steps_edit_id is not None:
@@ -3823,8 +4718,66 @@ class TodoWindow(object):
         if self.drag_id is not None:
             self.schedule_regroup()
             return
+        before = self._row_positions()
         self.store.resort()
         self.render()
+        if before:
+            # 布局要到下一帧才算完，等分配值就位再量新位置
+            GLib.timeout_add(20, lambda: (self._animate_regroup(before), False)[1])
+
+    def _row_positions(self):
+        """记下每行当前的 y（相对列表容器），归位后用来算滑动距离。"""
+        positions = {}
+        for item_id, row in self.rows.items():
+            try:
+                positions[item_id] = row.get_allocation().y
+            except Exception:
+                pass
+        return positions
+
+    def _animate_regroup(self, before):
+        """归位后让「往下走」的行滑到位，而不是瞬移（用户点名要的向下动效）。"""
+        if not self.win.get_visible():
+            return
+        for item_id, row in self.rows.items():
+            old = before.get(item_id)
+            if old is None:
+                continue
+            try:
+                new = row.get_allocation().y
+            except Exception:
+                continue
+            delta = int(old - new)
+            if delta >= 0:                 # 往上走/没动就不做，只做「向下」
+                continue
+            self._slide_down(row, max(delta, -self.REGROUP_ANIM_MAX))
+
+    def _slide_down(self, row, delta):
+        """把行从 delta（负=偏上）处往下滑回 0，margin 上下互补，别让后面的行跳。"""
+        steps = max(1, self.REGROUP_ANIM_MS // self.REGROUP_ANIM_STEP_MS)
+        state = {"left": steps}
+
+        def tick():
+            state["left"] -= 1
+            left = state["left"]
+            try:
+                if left <= 0:
+                    row.set_margin_top(0)
+                    row.set_margin_bottom(0)
+                    return False
+                offset = int(delta * left / steps)
+                row.set_margin_top(offset)
+                row.set_margin_bottom(-offset)
+                return True
+            except Exception:
+                return False
+
+        try:
+            row.set_margin_top(delta)
+            row.set_margin_bottom(-delta)
+        except Exception:
+            return
+        GLib.timeout_add(self.REGROUP_ANIM_STEP_MS, tick)
 
     # ---- 改名 ----
     @property
@@ -3969,6 +4922,10 @@ class TodoWindow(object):
             except Exception:
                 pass
         menu = Gtk.Menu()
+        edit_item = Gtk.MenuItem(label=tr("改文字…", "Edit text…"))
+        edit_item.connect("activate", lambda _i: self.begin_edit(item["id"]))
+        menu.append(edit_item)
+        menu.append(Gtk.SeparatorMenuItem())
         waiting = self.store.state_of(item) == STATE_WAITING
         mix = Gtk.MenuItem(label=tr("取消「等待中」", "Clear \"Waiting\"") if waiting
                           else tr("标记为「等待中」", "Mark as \"Waiting\""))
@@ -4007,6 +4964,21 @@ class TodoWindow(object):
         if reminder:
             mix = Gtk.MenuItem(label=tr("取消提醒", "Clear reminder"))
             mix.connect("activate", lambda _i: self.clear_reminder_item(item["id"]))
+            menu.append(mix)
+
+        rule = self.store.repeat_of(item)
+        if rule is not None:
+            mix = Gtk.MenuItem(label=tr("改重复（%s）…", "Change repeat (%s)…")
+                               % repeat_label(rule))
+            mix.connect("activate", lambda _i: self.ask_repeat(item["id"]))
+            menu.append(mix)
+            mix = Gtk.MenuItem(label=tr("停止重复", "Stop repeating"))
+            mix.connect("activate", lambda _i: self.clear_repeat_item(item["id"]))
+            menu.append(mix)
+        else:
+            mix = Gtk.MenuItem(label=tr("设重复（每周三 / 每月5号 / 每10天）…",
+                                        "Make repeating (weekly / monthly / every N days)…"))
+            mix.connect("activate", lambda _i: self.ask_repeat(item["id"]))
             menu.append(mix)
 
         steps = self.store.steps_of(item)
@@ -4103,7 +5075,7 @@ class TodoWindow(object):
             # no_show_all 会让 show_all() 直接跳过，只能逐个 show()
             self.compact_line.show()
             self.compact_title.show()
-            self.compact_count.show()
+            self._sync_compact_alert()
             self.header.set_spacing(6)
             self.header.set_margin_start(9)
             self.header.set_margin_end(4)
@@ -4112,6 +5084,8 @@ class TodoWindow(object):
         else:
             self.header.get_style_context().remove_class("compact")
             self.compact_line.hide()
+            self.compact_alert.hide()
+            self.compact_count.hide()
             self.header_left.show_all()
             self.header.set_spacing(8)
             self.header.set_margin_start(16)
@@ -4282,22 +5256,7 @@ class TodoWindow(object):
         self._archive_window = ArchiveWindow(self)
         return self._archive_window
 
-    # ---- 双击 / 点别处 ----
-    def is_double_click(self, item_id):
-        last_id, last_at = self._last_click
-        return last_id == item_id and (time.time() - last_at) < 0.35
-
-    def handle_double_click(self, row):
-        """双击条目：撤回第一次单击的勾选，进入改名。"""
-        item_id = row.item_id
-        # 第一次点击把状态翻过一次了：这里翻回去，恢复双击前的样子
-        self.store.toggle(item_id)
-        self.redraw_row(item_id)
-        self._update_footer()
-        self._last_click = (None, 0.0)
-        self._last_toggle = (None, 0.0)
-        self.begin_edit(item_id)
-
+    # ---- 点别处 ----
     def _on_window_press(self, _widget, event):
         """点编辑框/编辑器以外的地方：保存退出（与 v0.2.x 一致）。"""
         if event.button != 1:
@@ -4368,22 +5327,39 @@ class TodoWindow(object):
 
     # ---- 拖拽排序 ----
     def _row_origin_y(self, row):
-        """这一行在屏幕上的顶边 y（用 translate_coordinates，别依赖 GdkWindow.get_origin）。"""
-        try:
-            ok, _x, y = row.translate_coordinates(self.win, 0, 0)
-            if ok:
-                _win_x, win_y = self.win.get_position()
-                return int(win_y + y)
-        except Exception:
-            pass
+        """这一行在屏幕上的顶边 y。
+
+        PyGObject 的 GdkWindow.get_origin() 返回 ``(success, x, y)``（第三项才是 y），
+        不能拿 ``[1]`` —— 那样拿到的是 x，所有行都会算出同一个顶边，向上拖就永远
+        只会落到最后一行（2026-12-15 WSLg 真窗口实测）。
+        """
         gdk_window = row.get_window()
-        if gdk_window is None:
-            return 0
-        return int(gdk_window.get_origin()[1])
+        if gdk_window is not None:
+            try:
+                origin = gdk_window.get_origin()
+                if isinstance(origin, (tuple, list)) and origin:
+                    return int(origin[-1])
+            except Exception:
+                pass                      # 退回坐标换算；拿不到位置时返回 0
+        try:
+            coords = row.translate_coordinates(self.win, 0, 0)
+            if coords is not None and len(coords) >= 2:
+                _win_x, win_y = self.win.get_position()
+                return int(win_y + coords[-1])
+        except Exception:
+            pass                          # 隐藏窗口量不到坐标：稳定返回 0
+        return 0
 
     def row_pressed(self, row, event):
         item = self.find_item(row.item_id)
         if item is None:
+            return
+        # 双击的第二下（GTK 的 _2BUTTON_PRESS / _3BUTTON_PRESS）才进入改文字。
+        # 第一下只记按下状态：可以接着按住拖动，松开也不做任何事。
+        if getattr(event, "type", None) in (Gdk.EventType._2BUTTON_PRESS,
+                                            Gdk.EventType._3BUTTON_PRESS):
+            self._press = None
+            self.begin_edit(row.item_id)
             return
         self._press = {"id": row.item_id, "y": event.y_root,
                        "time": time.time(), "moved": False, "event": event}
@@ -4399,19 +5375,11 @@ class TodoWindow(object):
         self.drag_to(event.y_root)
 
     def row_released(self, row, event):
-        press, self._press = self._press, None
+        self._press = None
         if self.drag_id is not None:
             self.end_drag()
             return True
-        if press is None or press["id"] != row.item_id:
-            return False
-        if abs(event.y_root - press["y"]) < 5:
-            item_id = row.item_id
-            if self._edit_id == item_id or self._steps_edit_id == item_id:
-                return False
-            self.toggle_item(item_id)
-            self._last_click = (item_id, time.time())
-            return True
+        # 单击松手不编辑：条目正文的单次按下只服务于拖拽，编辑由双击触发。
         return False
 
     def begin_drag(self, item_id):
@@ -4581,14 +5549,120 @@ class TodoWindow(object):
         self.flash_hint(tr("已设提醒：%s", "Reminder set: %s")
                         % format_remind_time(when))
 
+    # ---- 周期任务 ----
+    def ask_repeat(self, item_id):
+        item = self.find_item(item_id)
+        if item is None:
+            return
+        if self._repeat_dialog is not None:
+            try:
+                self._repeat_dialog.destroy()
+            except Exception:
+                pass
+            self._repeat_dialog = None
+        dialog = Gtk.Dialog(title=tr("设重复", "Repeat"), transient_for=self.win)
+        dialog.add_button(tr("取消", "Cancel"), Gtk.ResponseType.CANCEL)
+        ok = dialog.add_button(tr("设好", "Set"), Gtk.ResponseType.OK)
+        if self.store.repeat_of(item) is not None:
+            # 已经带周期的才有「停止重复」；它在同一个对话框里，省得再教一遍右键
+            stop = dialog.add_button(tr("停止重复", "Stop repeating"), 99)
+            stop.set_tooltip_text(tr("清掉周期规则，这条待办和它的提醒都留着",
+                                     "Drop the rule; the to-do and its reminder stay"))
+        ok.set_receives_default(True)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        box = dialog.get_content_area()
+        box.set_spacing(6)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        box.set_margin_top(12)
+        box.set_margin_bottom(8)
+        label = Gtk.Label(label=tr("多久一次（每周三 9:00 / 每月5号 / 每10天）",
+                                   "How often (Wed 9:00 / 5th / every 10 days)"))
+        label.set_xalign(0)
+        box.pack_start(label, False, False, 0)
+        entry = Gtk.Entry()
+        rule = self.store.repeat_of(item)
+        if rule is not None:
+            entry.set_text(repeat_label(rule))
+            entry.select_region(0, -1)
+        else:
+            entry.set_placeholder_text(tr("比如 每周三 9:00", "e.g. Wed 9:00"))
+        box.pack_start(entry, False, False, 0)
+        hint = Gtk.Label(label=tr("勾掉这一期后它会自己滚到下一期；右键「停止重复」就不再弹。\n"
+                                  "「每周三」「每月5号」落点固定；「每10天」从勾掉那天起算。\n"
+                                  "输入框里也能直接写：开会 @每周三 9:00",
+                                  "Checking it off rolls it to the next round; \"Stop repeating\" "
+                                  "ends it.\nWeekly/monthly land on a fixed day; \"every N days\" "
+                                  "counts from the day you check it off.\n"
+                                  "Or type it straight into the box: meeting @wed 9:00"))
+        hint.set_xalign(0)
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("hint")
+        box.pack_start(hint, False, False, 0)
+        error = Gtk.Label(label="")
+        error.get_style_context().add_class("dlg-error")
+        error.set_xalign(0)
+        box.pack_start(error, False, False, 0)
+        dialog.show_all()
+        self._repeat_dialog = dialog
+
+        def submit(_dialog=None, _response=None):
+            rule = parse_repeat_text(entry.get_text())
+            if rule is None:
+                error.set_text(tr("写成「每周三 9:00」「每月5号」「每10天」这样",
+                                  "Use e.g. Wed 9:00 / 5th / every 10 days"))
+                return
+            _item, nxt = self.store.set_repeat(item_id, rule)
+            self.redraw_row(item_id)
+            self._update_footer()
+            dialog.destroy()
+            self._repeat_dialog = None
+            if nxt:
+                self.flash_hint(tr("重复已设：%s（下次 %s）",
+                                   "Repeats: %s (next %s)")
+                                % (repeat_label(rule), format_remind_time(nxt)))
+            else:
+                self.flash_hint(tr("重复已设：%s", "Repeats: %s") % repeat_label(rule))
+
+        entry.connect("activate", lambda _e: submit())
+        def on_response(d, response):
+            if response == Gtk.ResponseType.OK:
+                submit()
+                return
+            if response == 99:               # 「停止重复」
+                d.destroy()
+                self._repeat_dialog = None
+                self.clear_repeat_item(item_id)
+                return
+            d.destroy()
+
+        dialog.connect("response", on_response)
+        entry.grab_focus()
+
+    def clear_repeat_item(self, item_id):
+        self.store.clear_repeat(item_id)
+        self.redraw_row(item_id)
+        self._update_footer()
+        self.flash_hint(tr("已停止重复（待办和提醒都还在）",
+                           "No longer repeating (the to-do and its reminder stay)"))
+
     def _remind_tick(self, raise_it=True):
         self._remind_job = None
+        try:
+            if self.store.wake_due():          # A 方案：到期的周期条目放回清单
+                self.render(keep_scroll=True)
+        except Exception:
+            pass
         try:
             due = self.store.due_reminders()
         except Exception:
             due = []
         if due:
             for item in due:
+                if self.store.repeat_of(item) is not None:
+                    # 带周期的：先把这一期的计划时刻记下来（滚动时当基准），
+                    # 提醒本身照旧只响一次，不因为「有周期」就一直响。
+                    item["fired_plan"] = item["remind_at"]
                 item["remind_at"] = None
             self.store.save()
             for item in due:
@@ -4607,24 +5681,53 @@ class TodoWindow(object):
         return False
 
     def show_alert(self, items):
-        names = []
-        for item in items[:3]:
-            text = item["text"].strip()
-            names.append(text[:16] + ("…" if len(text) > 16 else ""))
         self._alert = items
         self.hint.get_style_context().add_class("warn")
-        self.hint.set_text("⏰ %s%s" % (tr("；", ", ").join(names),
-                                      tr(" 等 %d 条", " and %d more") % len(items)
-                                      if len(items) > 3 else ""))
+        self.hint.set_text("⏰ %s" % self._alert_summary(items))
         self.alert_btn.set_no_show_all(False)
         self.alert_btn.show()
         self.undo_btn.hide()
+        self._sync_compact_alert()
+        if self.store.ui.get("collapsed"):
+            # 折叠态：提醒进了单行标题栏，窗口按新内容重新量宽（锚点仍贴原来那条边）
+            width, height = self._collapsed_size()
+            self._resize_anchored(width, height, from_width=self.win.get_size()[0])
 
     def dismiss_alert(self):
         self._alert = None
         self.alert_btn.hide()
         self.hint.get_style_context().remove_class("warn")
+        self._sync_compact_alert()
+        if self.store.ui.get("collapsed"):
+            width, height = self._collapsed_size()
+            self._resize_anchored(width, height, from_width=self.win.get_size()[0])
         self._update_footer()
+
+    @staticmethod
+    def _alert_summary(items):
+        """到点提醒里列的名字：最多 3 个，各截 16 字，多的写「等 N 条」。"""
+        names = []
+        for item in items[:3]:
+            text = item["text"].strip()
+            names.append(text[:16] + ("…" if len(text) > 16 else ""))
+        return tr("；", ", ").join(names) + (
+            tr(" 等 %d 条", " and %d more") % len(items) if len(items) > 3 else "")
+
+    def _sync_compact_alert(self):
+        """折叠态单行：有到点提醒时显示金色「⏰ 标题 + 知道了」，否则回到计数。"""
+        collapsed = bool(self.store.ui.get("collapsed"))
+        if collapsed and self._alert:
+            text = "⏰ " + self._alert_summary(self._alert)
+            self.compact_alert_label.set_text(text)
+            self.compact_alert_label.set_tooltip_text(text)
+            self.compact_alert_label.show()
+            self.compact_alert_btn.show()
+            self.compact_alert.show()
+            self.compact_count.hide()
+        else:
+            self.compact_alert.hide()
+            if collapsed:
+                self.compact_count.show()
 
     def _remind_stop(self):
         if self._remind_job is not None:
@@ -4714,6 +5817,7 @@ class ArchiveWindow(object):
         "done": (tr("完成", "Done"), "badge today"),
         "cleared": (tr("清掉", "Cleared"), "badge mid"),
         "deleted": (tr("删除", "Deleted"), "badge hi"),
+        "repeat": (tr("一期", "Round"), "badge rep"),
     }
 
     def __init__(self, app):
@@ -4798,9 +5902,13 @@ class ArchiveWindow(object):
     def refresh(self):
         for child in self.listbox.get_children():
             child.destroy()
-        records = sorted(self.app.store.archive,
-                         key=lambda record: record.get("archived_at") or 0,
-                         reverse=True)
+        # 周期任务的记录**置顶**：翻到下一期后主清单里看不到它们，
+        # 「想看 / 想停某条周期」就走这里 —— 点「恢复」回到清单再改。
+        # 组内仍按归档时间新→旧，和原来一致。
+        records = sorted(
+            self.app.store.archive,
+            key=lambda record: (0 if (record.get("reason") or "") == "repeat" else 1,
+                                -(record.get("archived_at") or 0)))
         self.title.set_text(tr("归档", "Archive") if not records
                           else tr("归档 · %d 条", "Archive · %d") % len(records))
         if not records:
@@ -4993,6 +6101,10 @@ def run_check():
         with open(csv_path, "r", encoding="utf-8-sig") as handle:
             if len(handle.read().strip().splitlines()) != len(reloaded.items) + 1:
                 problems.append("CSV 应是表头 + 每条一行")
+
+        # ---- 周期任务：存储层 / 快速后缀 ----
+        # 单独一个函数，和 check_repeat_rules 一样不依赖 GTK 画面 —— 没装 GTK 的机器也能跑。
+        check_repeat_store(problems, temp_dir)
 
         # ---- 数据格式版本 ----
         # 1) 没有 version 字段的旧文件：按 v1 读
@@ -5298,6 +6410,9 @@ def run_check():
         if not reread.clear_reminder(r1["id"]) or reread.due_reminders(now=base):
             problems.append("取消提醒后仍会到点")
 
+        # ---- 周期任务（纯规则层；拆成独立函数，没装 GTK 的机器也能单独验）----
+        check_repeat_rules(problems)
+
         # ---- 默认排序：未完成 → 等待中 → 已完成（同组内保持手动顺序）----
         order = Store(os.path.join(temp_dir, "order.json"))
         a = order.add("A")            # 顺序：A B C D（新增插到最前）
@@ -5336,13 +6451,26 @@ def run_check():
             problems.append("乱序的老数据读进来没有归位: %r"
                             % ([item["text"] for item in messy.items],))
 
-        reloaded.ui.update({"x": 123, "y": 45, "collapsed": True, "alpha": 0.82})
+        reloaded.ui.update({"x": 123, "y": 45, "collapsed": True, "alpha": 0.82,
+                            "theme": "light"})
         reloaded.save()
         restored = Store(path)
         if (restored.ui["x"], restored.ui["y"], restored.ui["collapsed"]) != (123, 45, True):
             problems.append("窗口状态未正确恢复")
         if abs(restored.ui["alpha"] - 0.82) > 1e-6:
             problems.append("透明度设置未正确恢复")
+        if restored.ui.get("theme") != "light":
+            problems.append("主题选择未正确恢复: %r" % (restored.ui.get("theme"),))
+        if Store(path).ui.get("theme") not in ("dark", "light", "system"):
+            problems.append("默认主题不在三档里: %r" % (Store(path).ui.get("theme"),))
+        # 认不出的主题值回退到默认，不污染窗口状态
+        bad_theme = json.load(open(path, "r", encoding="utf-8"))
+        bad_theme.setdefault("ui", {})["theme"] = "neon"
+        bad_theme_path = os.path.join(temp_dir, "bad-theme.json")
+        with open(bad_theme_path, "w", encoding="utf-8") as handle:
+            json.dump(bad_theme, handle, ensure_ascii=False)
+        if Store(bad_theme_path).ui.get("theme") not in ("dark", "light", "system"):
+            problems.append("无效主题值没有回退到默认")
 
         if restored.clear_done() != 1 or len(Store(path).items) != 1:
             problems.append("清除已完成失败")
@@ -5420,7 +6548,7 @@ def run_check():
             if tr("3 项未完成", "3 unfinished") not in app.count.get_text():
                 problems.append("摘要没显示 3 项未完成: %r" % (app.count.get_text(),))
 
-            # 勾选只重画该行（不重建控件）——双击改名能工作、也不卡的前提。
+            # 勾选只重画该行（不重建控件）——行控件活着，改文字才接得上、也不卡。
             # 先让「已完成」组存在，这样这次勾选只改计数、不改变分组结构。
             ui_store.toggle(second["id"])
             app.render(keep_scroll=False)
@@ -5504,12 +6632,83 @@ def run_check():
             app.begin_edit(first["id"])
             edit_row = app.rows.get(first["id"])
             if edit_row is None or edit_row._edit_entry is None:
-                problems.append("双击改名没有打开输入框")
+                problems.append("点条目正文没有打开改文字输入框")
             else:
                 edit_row._edit_entry.set_text("  改过的文字  ")
                 app.end_edit(save=True)
                 if app.find_item(first["id"])["text"] != "改过的文字":
                     problems.append("行内改名没有保存/去空白")
+
+            # 条目手势：单击按住拖动、双击改文字、勾选只认左边圆圈
+            third_row = app.rows.get(third["id"])
+            if third_row is None:
+                problems.append("界面自检：第三条没有渲染出来")
+            else:
+                state_before = ui_store.state_of(app.find_item(third["id"]))
+
+                def mouse_event(kind, y_root=120.0):
+                    return type("FakeMouse", (), {"type": kind, "button": 1,
+                                                  "y_root": y_root})()
+
+                # 单击（按下→松开）：不改状态，也不进编辑
+                single = mouse_event(Gdk.EventType.BUTTON_PRESS)
+                app.row_pressed(third_row, single)
+                app.row_released(third_row, single)
+                if ui_store.state_of(app.find_item(third["id"])) != state_before:
+                    problems.append("单击条目正文改了完成状态（只有点左边圆圈才能改状态）")
+                if app._edit_id is not None:
+                    problems.append("单击条目正文进了改文字（现在应当双击才编辑）")
+
+                # 第二下是 GTK 的 _2BUTTON_PRESS：进改文字，状态不变；松手不打断编辑
+                double = mouse_event(Gdk.EventType._2BUTTON_PRESS)
+                app.row_pressed(third_row, double)
+                if app._edit_id != third["id"]:
+                    problems.append("双击条目没有进入改文字")
+                app.row_released(third_row, double)
+                if ui_store.state_of(app.find_item(third["id"])) != state_before:
+                    problems.append("双击条目把完成状态改了（编辑不该动状态）")
+                if app._edit_id != third["id"]:
+                    problems.append("双击后的松手把编辑状态弄乱了")
+                app.end_edit(save=False)
+
+                third_row.check.on_click()
+                if ui_store.state_of(app.find_item(third["id"])) == state_before:
+                    problems.append("点左边圆圈没有把条目勾成完成")
+                app.toggle_item(third["id"])
+
+                # 行顶边取 GdkWindow.get_origin() 的 y（第三项），不能误取 x（第二项）
+                class _OriginStub(object):
+                    def get_origin(self):
+                        return (1, 111, 299)
+
+                class _RowStub(object):
+                    def get_window(self):
+                        return _OriginStub()
+
+                if app._row_origin_y(_RowStub()) != 299:
+                    problems.append("拖动时把行顶边算成了 x 而不是 y（向上拖会落错位置）")
+
+                # 单击按住上下移动超过 5px：进入拖动，不误进编辑；松手结束拖动
+                drag_row = app.rows.get(third["id"])
+                if drag_row is None:
+                    problems.append("界面自检：拖动前找不到第三条")
+                else:
+                    drag_before = ui_store.state_of(app.find_item(third["id"]))
+                    drag_press = mouse_event(Gdk.EventType.BUTTON_PRESS, 120.0)
+                    drag_move = mouse_event(Gdk.EventType.MOTION_NOTIFY, 128.0)
+                    app.row_pressed(drag_row, drag_press)
+                    app.row_motion(drag_row, drag_move)
+                    if app.drag_id != third["id"]:
+                        problems.append("单击按住条目上下移动没有进入拖动")
+                    if app._edit_id is not None:
+                        problems.append("拖动条目时误进了改文字")
+                    app.row_released(drag_row, drag_move)
+                    if app.drag_id is not None:
+                        problems.append("松开条目后拖动状态没有结束")
+                    if app._edit_id is not None:
+                        problems.append("拖动松手后误进了改文字")
+                    if ui_store.state_of(app.find_item(third["id"])) != drag_before:
+                        problems.append("拖动条目改了完成状态")
 
             # 子步骤：保存、勾选
             ui_store.set_steps(first["id"], [{"text": "步骤甲", "done": False},
@@ -5564,9 +6763,76 @@ def run_check():
                 problems.append("到点后没有显示「知道了」")
             if ui_store.due_reminders():
                 problems.append("到点提醒没有被清掉，会重复响")
-            app.dismiss_alert()
+            if "界面自检提醒" not in app.hint.get_text():
+                problems.append("提醒横幅里没有待办标题: %r" % (app.hint.get_text(),))
+            # 折叠态：金色「⏰ 标题 + 知道了」必须进单行标题栏，不展开也看得见
+            app.toggle_collapsed()
+            if not app.compact_alert.get_visible():
+                problems.append("折叠后到点提醒没有出现在单行标题栏")
+            if "⏰" not in app.compact_alert_label.get_text() \
+                    or "界面自检提醒" not in app.compact_alert_label.get_text():
+                problems.append("折叠态提醒文字不对: %r"
+                                % (app.compact_alert_label.get_text(),))
+            if not app.compact_alert_btn.get_visible():
+                problems.append("折叠态提醒没有「知道了」按钮")
+            if app.compact_count.get_visible():
+                problems.append("折叠态显示提醒时计数还占着位置")
+            app.toggle_collapsed()
+            if app.compact_alert.get_visible():
+                problems.append("展开后单行标题栏的提醒没有收起")
+            if app.compact_count.get_visible():
+                problems.append("展开后单行计数没有收起")
+            # 折叠态点「知道了」：提醒与标题栏金色内容一起收起，回到计数
+            app.toggle_collapsed()
+            app.compact_alert_btn.emit("clicked")
+            if app._alert is not None:
+                problems.append("折叠态点「知道了」没有清掉提醒")
+            if app.compact_alert.get_visible() or not app.compact_count.get_visible():
+                problems.append("折叠态点「知道了」后标题栏没有回到计数")
+            app.toggle_collapsed()
             if app.alert_btn.get_visible():
                 problems.append("点「知道了」后横幅没有收起")
+
+            # 归档窗口：周期记录必须排在前面（主清单里看不到它们时靠这里找）
+            ui_store.archive.append({"item": {"id": 9001, "text": "普通归档"},
+                                     "archived_at": 3, "reason": "done", "index": None})
+            ui_store.archive.append({"item": {"id": 9002, "text": "周期归档",
+                                              "repeat": make_repeat("weekly", wd=2)},
+                                     "archived_at": 1, "reason": "repeat", "index": None})
+            ordered = sorted(ui_store.archive,
+                             key=lambda record: (
+                                 0 if (record.get("reason") or "") == "repeat" else 1,
+                                 -(record.get("archived_at") or 0)))
+            if not ordered or ordered[0].get("reason") != "repeat":
+                problems.append("归档没有把周期记录置顶: %r"
+                                % ([r.get("reason") for r in ordered[:3]],))
+            for record in (ordered[0], ordered[1]):
+                ui_store.archive.remove(record)
+
+            # 周期任务：输入框那条路（@周期）+ 行内徽标
+            rep_item = ui_store.add("界面自检周期 @每周三9:00")
+            if rep_item is None or rep_item.get("repeat") is None:
+                problems.append("输入框的 @每周三 没有变成规则")
+            elif not rep_item.get("remind_at"):
+                problems.append("输入框的 @周期 没有把提醒设到下一期")
+            else:
+                rep_texts = [spec[1] for spec in app.meta_specs(rep_item)]
+                if repeat_short_label(rep_item["repeat"]) not in rep_texts:
+                    problems.append("周期徽标没进元信息行: %r" % (rep_texts,))
+                if not any(spec[0] == "repeat" for spec in app.meta_specs(rep_item)):
+                    problems.append("周期徽标不是可点击的 repeat 类型（点不开改/停重复）")
+                ui_store.toggle(rep_item["id"])
+                if ui_store.state_of(rep_item) != STATE_DONE:
+                    problems.append("界面勾选后周期条目应留在完成区")
+                done_info = ui_store.repeat_done_of(rep_item)
+                if not done_info or not done_info.get("next"):
+                    problems.append("界面勾选后没记下下一期时间")
+                else:
+                    done_texts = [spec[1] for spec in app.meta_specs(rep_item, done=True)]
+                    if not any("下次" in text for text in done_texts):
+                        problems.append("完成区的周期条目没有显示「下次」: %r"
+                                        % (done_texts,))
+                app.redraw_row(rep_item["id"])      # 滚过之后重画不能炸
 
             # 折叠 / 展开
             app.toggle_collapsed()
@@ -5604,6 +6870,21 @@ def run_check():
             if tr("项未完成", "unfinished") not in off_app.compact_count.get_text():
                 problems.append("折叠态计数没有同步: %r"
                                 % off_app.compact_count.get_text())
+            # 折叠态到点提醒：标题栏变宽容纳金色提醒，但仍是单行高度（≤44）
+            off_app.show_alert([{"text": "折叠态到点提醒"}])
+            alert_w, alert_h = off_app._collapsed_size()
+            if not off_app.compact_alert.get_visible() \
+                    or "⏰" not in off_app.compact_alert_label.get_text():
+                problems.append("折叠态提醒没有进单行标题栏")
+            if alert_w <= compact_w:
+                problems.append("折叠态出现提醒后标题栏没有变宽容纳它: %r / %r"
+                                % (alert_w, compact_w))
+            if not (24 <= alert_h <= 44):
+                problems.append("折叠态带提醒时高度超出单行（应在 24~44）: %r" % (alert_h,))
+            off_app.dismiss_alert()
+            if off_app.compact_alert.get_visible() \
+                    or not off_app.compact_count.get_visible():
+                problems.append("折叠态收起提醒后没有回到计数")
             off_app.toggle_collapsed()
             if off_app._geometry_pending[0] != expanded_w:
                 problems.append("展开没有恢复原来的宽度: %r/%r"
@@ -5651,6 +6932,38 @@ def run_check():
                 problems.append("窗口应当允许拉宽到 900: %r" % (app.panel_w,))
             if app.clamp.max_width != PANEL_W_MAX:
                 problems.append("内容列限宽不是 520: %r" % (app.clamp.max_width,))
+
+            # 主题手动切换（v0.5.3）：菜单三档、立即生效、重建色板、落盘、认不出的值拒绝
+            if set(app._theme_items) != {"dark", "light", "system"}:
+                problems.append("主题菜单不是深/浅/跟随系统三档: %r"
+                                % (sorted(app._theme_items),))
+            old_palette = app.palette
+            if not app.set_theme("light"):
+                problems.append("切浅色返回失败")
+            if app.store.ui.get("theme") != "light" \
+                    or Store(ui_path).ui.get("theme") != "light":
+                problems.append("浅色主题没有落盘: %r" % (app.store.ui.get("theme"),))
+            if app.palette is old_palette:
+                problems.append("切主题后没有重建自绘色板")
+            if not app._theme_items["light"].get_active() \
+                    or app._theme_items["dark"].get_active():
+                problems.append("主题菜单的单选状态没有跟着切换")
+            gtk_settings = Gtk.Settings.get_default()
+            if gtk_settings is not None and gtk_settings.get_property(
+                    "gtk-application-prefer-dark-theme"):
+                problems.append("切浅色后 gtk-application-prefer-dark-theme 还是 True")
+            if not app.set_theme("dark"):
+                problems.append("切深色返回失败")
+            if gtk_settings is not None and not gtk_settings.get_property(
+                    "gtk-application-prefer-dark-theme"):
+                problems.append("切深色后 gtk-application-prefer-dark-theme 不是 True")
+            if app.set_theme("pink") or app.store.ui.get("theme") != "dark":
+                problems.append("认不出的主题名不该生效")
+            if not app.set_theme("system") or app.store.ui.get("theme") != "system":
+                problems.append("切「跟随系统」失败")
+            if Store(ui_path).ui.get("theme") != "system":
+                problems.append("「跟随系统」没有落盘")
+            app.set_theme("dark")       # 复原，别把后续断言带到浅色上
 
             app._remind_stop()
             app._cancel_regroup()
@@ -5881,8 +7194,10 @@ def run_doctor():
     crash_path = os.path.join(directory, "crash.log")
     if os.path.exists(crash_path):
         row(tr("崩溃日志", "crash log"), "WARN", tr("存在 %s（反馈时附上）", "found %s (attach it when reporting)") % crash_path)
-    row(tr("主题开关", "theme switch"), "OK", tr("DESKTOP_TODO_THEME=%s（默认 dark；light 跟随浅色）", "DESKTOP_TODO_THEME=%s (default dark; light follows light)")
-        % ("light" if _THEME_NAME == "light" else "dark"))
+    row(tr("主题开关", "theme switch"), "OK",
+        tr("当前 %s（标题栏右键 →「主题」可切深/浅/跟随系统；DESKTOP_TODO_THEME 只作未保存时的初始默认）",
+           "current %s (right-click title bar → Theme to switch dark/light/system; DESKTOP_TODO_THEME is only the initial default)")
+        % _THEME_NAME)
     if display is not None:
         try:
             count = display.get_n_monitors()
