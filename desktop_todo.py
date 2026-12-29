@@ -71,7 +71,7 @@ except (ImportError, ValueError):      # 没装 python3-gi 时 --doctor / --data
 APP_ID = "desktop-todo"
 # 商店规范要求倒置域名做包名；窗口类名/数据目录仍用 APP_ID，避免老用户数据搬家
 APP_STORE_ID = "com.github.xinming-chenniang.desktoptodo"
-APP_VERSION = "0.5.3"      # 发布版本；--version 打印它，--doctor 报告头部也带着它
+APP_VERSION = "0.5.4"      # 发布版本；--version 打印它，--doctor 报告头部也带着它
 DATA_VERSION = 1           # todos.json 的格式版本；改结构时 +1，并在 MIGRATIONS 里补迁移
 MIGRATIONS = {}            # {旧版本号: 函数(raw)->raw}；目前没有历史格式，先留好升级路径
 
@@ -120,6 +120,13 @@ TAG_LEN = 8                 # 单个标签最长几个字
 TAG_RE = re.compile(r"(?:^|\s)@([\w\u4e00-\u9fff]{1,%d})(?=\s|$)" % TAG_LEN)
 REMIND_POLL_MS = 15000          # 到点提醒的检查间隔（15 秒；只在主窗口里跑）
 REMIND_RE = re.compile(r"^\s*(\d{1,2})\s*[:：]\s*(\d{2})\s*$")
+REMIND_DATE_RE = re.compile(
+    r"^\s*(?:(\d{4})\s*[年\-/.]\s*)?(\d{1,2})\s*(?:月|[-/.])\s*"
+    r"(\d{1,2})\s*[日号]?(?:\s*(\d{1,2})\s*[:：]\s*(\d{2}))?\s*$")
+REMIND_TOMORROW_RE = re.compile(
+    r"^\s*(?:明天|明日|tomorrow)\s+(\d{1,2})\s*[:：]\s*(\d{2})\s*$",
+    re.IGNORECASE)
+REMIND_DEFAULT_HH = 9           # 只写日期没写时刻：按 09:00 提醒（与重复默认一致）
 
 # 条目状态：未完成 / 等待中 / 已完成
 # 「等待中」= 已经着手了，但在等别人反馈（现在自己动不了），所以既不算完成、也不该被当成待办催自己。
@@ -558,37 +565,84 @@ def parse_todotxt(text):
 
 
 def parse_remind_time(text, now=None):
-    """把 `HH:MM` 解析成「下一个该时刻」的时间戳；认不出返回 None。
+    """把 `HH:MM` / `M月D日 [HH:MM]` / `YYYY-MM-DD [HH:MM]` 解析成时间戳；认不出返回 None。
 
-    已经过了今天的这个点，就落到明天 —— 设提醒的人说「15:30」时，心里想的
-    是最近的那个 15:30，而不是要求他先想清楚今天是几号。
+    `HH:MM` 是「最近的那个时刻」：已经过了今天的这个点，就落到明天 —— 设提醒的人
+    说「15:30」时，心里想的是最近的那个 15:30，而不是要求他先想清楚今天是几号。
+    日期同理：不写年份取「最近一次还没到的那天」（今天的日期已过就落到明年，
+    所以 2 月 29 日落到下一个闰年）；只写日期按 09:00；写了年份就必须是将来的
+    真实日期（2026-02-30 这种直接判错，不让 mktime 静默进位）。也认显示用的
+    「明天 HH:MM」和英文 tomorrow HH:MM（「改提醒」对话框回填后原样提交不会报错）。
     """
-    match = REMIND_RE.match(str(text or ""))
+    raw = str(text or "").strip()
+    now = time.time() if now is None else now
+    match = REMIND_RE.match(raw)
+    if match is not None:
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            return None
+        local = time.localtime(now)
+        target = time.mktime((local.tm_year, local.tm_mon, local.tm_mday,
+                              hour, minute, 0, 0, 0, -1))
+        if target <= now:
+            target += 24 * 3600
+        return target
+
+    match = REMIND_TOMORROW_RE.match(raw)
+    if match is not None:
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            return None
+        day = datetime.date(*time.localtime(now)[:3]) + datetime.timedelta(days=1)
+        return time.mktime((day.year, day.month, day.day,
+                            hour, minute, 0, 0, 0, -1))
+
+    match = REMIND_DATE_RE.match(raw)
     if match is None:
         return None
-    hour, minute = int(match.group(1)), int(match.group(2))
+    year_raw, month_raw, day_raw, hour_raw, minute_raw = match.groups()
+    month, day = int(month_raw), int(day_raw)
+    if hour_raw is None:
+        hour, minute = REMIND_DEFAULT_HH, 0
+    else:
+        hour, minute = int(hour_raw), int(minute_raw)
     if hour > 23 or minute > 59:
         return None
-    now = time.time() if now is None else now
-    local = time.localtime(now)
-    target = time.mktime((local.tm_year, local.tm_mon, local.tm_mday,
-                          hour, minute, 0, 0, 0, -1))
-    if target <= now:
-        target += 24 * 3600
-    return target
+    if year_raw is not None:
+        year = int(year_raw)
+        try:
+            datetime.date(year, month, day)
+        except ValueError:
+            return None
+        target = time.mktime((year, month, day, hour, minute, 0, 0, 0, -1))
+        return target if target > now else None
+    today = datetime.date(*time.localtime(now)[:3])
+    for offset in range(5):          # 跨闰年最多看 5 年（2 月 29 日）
+        try:
+            when = datetime.date(today.year + offset, month, day)
+        except ValueError:
+            continue
+        target = time.mktime((when.year, when.month, when.day,
+                              hour, minute, 0, 0, 0, -1))
+        if target > now:
+            return target
+    return None
 
 
 def format_remind_time(when, now=None):
-    """把提醒时间写成「15:30 / 明天 15:30 / 10-25 15:30」。"""
+    """把提醒时间写成「15:30 / 明天 15:30 / 10-25 15:30 / 2027-10-25 15:30」。"""
     now = time.time() if now is None else now
     target = time.localtime(when)
     today = time.localtime(now)
-    tomorrow = time.localtime(now + 24 * 3600)
+    tomorrow = datetime.date(*today[:3]) + datetime.timedelta(days=1)
     clock = "%02d:%02d" % (target.tm_hour, target.tm_min)
     if (target.tm_year, target.tm_yday) == (today.tm_year, today.tm_yday):
         return clock
-    if (target.tm_year, target.tm_yday) == (tomorrow.tm_year, tomorrow.tm_yday):
+    if (target.tm_year, target.tm_yday) == (tomorrow.year, tomorrow.timetuple().tm_yday):
         return tr("明天 ", "tomorrow ") + clock
+    if target.tm_year != today.tm_year:
+        return "%04d-%02d-%02d " % (target.tm_year, target.tm_mon,
+                                    target.tm_mday) + clock
     return "%02d-%02d " % (target.tm_mon, target.tm_mday) + clock
 
 
@@ -717,17 +771,19 @@ def repeat_next(rule, after, completed=None):
     return None
 
 
-def repeat_catch_up(rule, anchor, now=None, limit=400):
+def repeat_catch_up(rule, anchor, now=None, limit=400, completed=None):
     """从卡住的 anchor 一期期往后推，直到严格晚于 now；只返回**最近的一期**。
 
     漏了三期回来，只补一期 —— 把三期提醒一起弹出来是骚扰，不是功能。
     补报的语义对三种规则都一样，但 weekly 只推 6 次、interval 要 5 次，
     所以这里必须循环推，不能「anchor + 周期」一步到位。
+    ``completed`` 只给 interval + base="done" 用：按完成日顺延的规则漏期后，
+    补报也必须从完成日基准排，不能退回计划日。
     """
     now = time.time() if now is None else now
     current = anchor
     for _ in range(limit):
-        nxt = repeat_next(rule, current)
+        nxt = repeat_next(rule, current, completed=completed)
         if nxt is None:
             return None
         if nxt > now:
@@ -818,9 +874,12 @@ def parse_quick_spec(text, now=None):
     认不出就当标签。对话框（右键「设重复」）不受这条限制，那边本来就是"要设重复"的语境。
     周期给了、时刻没给：提醒就取它的第一期（「设了周期就该会响」）。
     """
-    words = str(text or "").split()
-    # 「@每周三 9:00」这种中间带空格的写法：末尾是裸 HH:MM，前一个 token 是 @每…
-    # 只在这两块都认得出来时才成立 —— 单独一个裸 9:00 结尾仍按普通文字处理。
+    source = str(text or "")
+    matches = list(re.finditer(r"\S+", source))
+    words = [match.group(0) for match in matches]
+    # 「@每周三 9:00」「@12月25日 9:00」这种中间带空格的写法：末尾是裸 HH:MM，
+    # 前一个 token 是带 @ 的周期或日期。只在这两块都认得出来时才成立 ——
+    # 单独一个裸 9:00 结尾仍按普通文字处理。
     if len(words) >= 2 and REPEAT_TEXT_TIME_RE.fullmatch(words[-1]) \
             and words[-2].startswith(QUICK_SPEC_MARK):
         head = words[-2][len(QUICK_SPEC_MARK):]
@@ -828,7 +887,11 @@ def parse_quick_spec(text, now=None):
             candidate = parse_repeat_text(head)
             when = parse_remind_time(words[-1], now)
             if candidate is not None and when is not None:
-                return " ".join(words[:-2]), candidate, when
+                return source[:matches[-2].start()].rstrip(), candidate, when
+        else:
+            when = parse_remind_time(head + " " + words[-1], now)
+            if when is not None:
+                return source[:matches[-2].start()].rstrip(), None, when
     rule, remind, taken = None, None, 0
     for index in range(len(words) - 1, -1, -1):
         token = words[index]
@@ -850,7 +913,7 @@ def parse_quick_spec(text, now=None):
         return str(text or ""), None, None
     if remind is None and rule is not None:
         remind = repeat_next(rule, now if now is not None else time.time())
-    return " ".join(words[:len(words) - taken]), rule, remind
+    return source[:matches[-taken].start()].rstrip(), rule, remind
 
 
 def check_repeat_store(problems, temp_dir):
@@ -948,6 +1011,43 @@ def check_repeat_store(problems, temp_dir):
     if not rep_store.items[0].get("remind_at"):
         problems.append("停止重复不该把当前提醒一起清掉")
 
+    # 停止重复 / 重设周期：要把「等下一期」的休眠标记一起清掉，否则条目会一直被藏着
+    asleep_path = os.path.join(temp_dir, "repeat-asleep.json")
+    asleep = Store(asleep_path)
+    sleeper = asleep.add("睡着的周期任务")
+    asleep.set_repeat(sleeper["id"], weekly, now=time.time())
+    asleep.toggle(sleeper["id"])
+    asleep.archive_completed(now=time.time() + 24 * 3600)
+    if asleep.items[0].get("wake_at") is None:
+        problems.append("周期条目次日没有进入等待下一期的状态")
+    asleep.set_repeat(sleeper["id"], make_repeat("interval", days=10, base="plan"))
+    if asleep.items[0].get("wake_at") is not None or asleep.items[0].get("repeat_done") is not None:
+        problems.append("改周期后没有清掉休眠标记（条目会继续被隐藏）")
+    sleeper2 = asleep.add("停止重复的休眠任务")
+    asleep.set_repeat(sleeper2["id"], weekly, now=time.time())
+    asleep.toggle(sleeper2["id"])
+    asleep.archive_completed(now=time.time() + 24 * 3600)
+    if asleep.items[0].get("wake_at") is None:
+        problems.append("第二个周期条目没有进入等待下一期的状态")
+    asleep.clear_repeat(sleeper2["id"])
+    if asleep.items[0].get("wake_at") is not None or asleep.is_asleep(asleep.items[0]):
+        problems.append("停止重复后休眠标记还在（条目会一直不可见）")
+
+    # clear_done 翻转周期条目后必须落盘，否则重启后会回到已完成
+    clear_path = os.path.join(temp_dir, "repeat-clear.json")
+    clear_store = Store(clear_path)
+    c_item = clear_store.add("归档按钮翻转周期")
+    clear_store.set_repeat(c_item["id"], make_repeat("interval", days=3, base="plan"))
+    clear_store.toggle(c_item["id"])
+    c_info = clear_store.repeat_done_of(c_item)
+    expected_next = c_info.get("next") if c_info else None
+    if clear_store.clear_done() != 0:
+        problems.append("clear_done 把周期条目当普通完成归档了")
+    reopen_clear = Store(clear_path)
+    rolled_clear = reopen_clear.items[0] if reopen_clear.items else {}
+    if reopen_clear.state_of(rolled_clear) != STATE_TODO or rolled_clear.get("wake_at") != expected_next:
+        problems.append("clear_done 翻转周期后没有落盘（重启后会变回已完成）")
+
     # 快速后缀：@时间 / @周期（认不出的 @ 仍是标签）
     # 周期关键词一律「每」开头；不带「每」的 @周三 必须留在正文里（那是标签语义）
     quick = parse_quick_spec("开周会 @每周三9:00")
@@ -971,6 +1071,23 @@ def check_repeat_store(problems, temp_dir):
     quick = parse_quick_spec("写月度总结 @每月5号18:00")
     if quick[1] is None or quick[1].get("kind") != "month_day":
         problems.append("parse_quick_spec 没认出「@每月5号」: %r" % (quick,))
+    # 指定日期提醒：@12月25日 / @12月25日 09:00 / @2026-12-25 09:00
+    fixed = time.mktime((2026, 12, 1, 12, 0, 0, 0, 0, -1))
+    quick = parse_quick_spec("交房租 @12月25日 09:00", now=fixed)
+    if quick[0] != "交房租" or quick[1] is not None or quick[2] != time.mktime(
+            (2026, 12, 25, 9, 0, 0, 0, 0, -1)):
+        problems.append("parse_quick_spec 没认出「@12月25日 09:00」: %r" % (quick,))
+    quick = parse_quick_spec("祝妈妈生日快乐 @12月25日", now=fixed)
+    if quick[0] != "祝妈妈生日快乐" or quick[1] is not None or quick[2] != time.mktime(
+            (2026, 12, 25, 9, 0, 0, 0, 0, -1)):
+        problems.append("parse_quick_spec 没认出「@12月25日」: %r" % (quick,))
+    quick = parse_quick_spec("交房租 @2026-12-25 09:00", now=fixed)
+    if quick[0] != "交房租" or quick[1] is not None or quick[2] != time.mktime(
+            (2026, 12, 25, 9, 0, 0, 0, 0, -1)):
+        problems.append("parse_quick_spec 没认出「@2026-12-25 09:00」: %r" % (quick,))
+    quick = parse_quick_spec("开  会\t讨论 @18:30")
+    if quick[0] != "开  会\t讨论" or quick[1] is not None or quick[2] is None:
+        problems.append("parse_quick_spec 改写了正文里的空白: %r" % (quick,))
     add_store = Store(os.path.join(temp_dir, "quick.json"))
     made = add_store.add("开周会 @每周三9:00")
     if made is None or made["text"] != "开周会":
@@ -978,6 +1095,11 @@ def check_repeat_store(problems, temp_dir):
                         % (made and made["text"],))
     elif made.get("repeat") is None or not made.get("remind_at"):
         problems.append("add 没把 @周期 变成规则 + 提醒")
+    dated = add_store.add("交房租 @12月25日 09:00")
+    if dated is None or dated["text"] != "交房租" or not dated.get("remind_at") \
+            or dated.get("repeat") is not None:
+        problems.append("add 没把 @12月25日 09:00 变成一次性的日期提醒: %r"
+                        % (dated,))
     if add_store.add("问老王 @电话")["tags"] != ["电话"]:
         problems.append("@电话 仍然应该是标签")
     raw_item = add_store.add("开会时间 @每周三9:00", quick=False)
@@ -1065,6 +1187,14 @@ def check_repeat_rules(problems):
              at(2026, 12, 16))
         same("每隔 10 天 漏 5 期后补报", repeat_catch_up(ten_plan, stuck, now),
              at(2026, 12, 24))
+        # 按完成日的间隔型：漏期补报也必须从完成日基准排，不能退回计划日
+        done_anchor = at(2026, 12, 1)
+        done_at = at(2026, 12, 5, 20, 0)
+        same("每隔 10 天 按完成日 首次下一期",
+             repeat_next(ten_done, done_anchor, completed=done_at), at(2026, 12, 15))
+        same("每隔 10 天 按完成日 漏期后补报",
+             repeat_catch_up(ten_done, done_anchor, at(2026, 12, 27, 12, 0),
+                             completed=done_at), at(2027, 1, 4))
 
         # 4) 月末夹紧：5 号永远不用夹，31 号必须夹
         same("每月 5 号 在 2 月", repeat_next(month_5, at(2027, 1, 31)),
@@ -1461,6 +1591,7 @@ def single_instance_start(root, on_raise, on_add=None):
             return
         data = b""
         try:
+            connection.settimeout(0.5)        # 对端连上不发数据也不能卡住 GUI 主循环
             data = connection.recv(4096)
             connection.sendall(b"ok\n")
         except OSError:
@@ -1476,6 +1607,15 @@ def single_instance_start(root, on_raise, on_add=None):
     try:
         root.tk.createfilehandler(server, tk.READABLE, on_readable)
     except (tk.TclError, AttributeError):
+        try:
+            server.close()
+        except OSError:
+            pass
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
         _SERVER = None
 
 
@@ -1508,6 +1648,7 @@ _HOTKEY = None
 def hotkey_install(root, spec, callback):
     """注册全局快捷键（按下时调用 callback()）；返回 (成功?, 失败原因代码)。"""
     global _HOTKEY
+    hotkey_remove()                  # 改键/重试前先释放旧抓取，避免旧键一直被占用
     hotkey = X11Hotkey()
     if hotkey.install(root, spec, callback):
         _HOTKEY = hotkey
@@ -1675,6 +1816,7 @@ def raise_running_instance(payload=b"raise\n"):
     try:
         client.connect(ipc_socket_path())
     except OSError:
+        client.close()
         return False
     try:
         client.sendall(payload)
@@ -1684,6 +1826,25 @@ def raise_running_instance(payload=b"raise\n"):
     finally:
         client.close()
     return True
+
+
+def instance_running():
+    """单实例套接字上是否真有活着的实例在监听（只读探活）。
+
+    不用 ``os.path.exists(ipc_socket_path())``：进程崩溃后套接字文件会残留，
+    但监听方已经关掉，/proc/net/unix 里不再有这条路径。也不能去连它——服务端
+    把空连接当作唤回，会把窗口叫出来。没有 /proc 的平台退回「文件存在」。
+    """
+    path = ipc_socket_path()
+    try:
+        with open("/proc/net/unix", "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                parts = line.split(None, 7)
+                if len(parts) == 8 and parts[7].strip() == path:
+                    return True
+    except OSError:
+        return os.path.exists(path)
+    return False
 
 
 # ===========================================================================
@@ -1716,6 +1877,8 @@ class Store(object):
                    "topmost": False, "hotkey": HOTKEY_DEFAULT,
                    "width": None, "height": None, "done_collapsed": False,
                    "sound": True, "theme": start_theme,
+                   # 子步骤全部勾完时，主待办是否跟着自动完成（默认关 = 老行为：互不影响）
+                   "steps_autocomplete": False,
                    # 只表示「用户对开机自启表过态」：关掉后不再被默认打开（v0.5.1）
                    "autostart_decided": False,
                    # 首次启动引导（v0.5.2）：只写进 todos.json 的 ui，不新增文件、不联网
@@ -1809,7 +1972,7 @@ class Store(object):
                     "priority": priority if priority in (PRIORITY_NONE, PRIORITY_MID,
                                                         PRIORITY_HIGH) else PRIORITY_NONE,
                     "today": bool(entry.get("today")),
-                    "created": float(entry.get("created") or time.time()),
+                    "created": self._load_created(entry),
                     "remind_at": self._load_remind_at(entry),
                     "fired_plan": self._load_remind_at(entry, "fired_plan"),
                     "repeat": repeat_parse(entry.get("repeat")),
@@ -1836,6 +1999,8 @@ class Store(object):
                 self.ui["topmost"] = ui["topmost"]
             if isinstance(ui.get("sound"), bool):
                 self.ui["sound"] = ui["sound"]
+            if isinstance(ui.get("steps_autocomplete"), bool):
+                self.ui["steps_autocomplete"] = ui["steps_autocomplete"]
             theme = ui.get("theme")
             if isinstance(theme, str) and theme.strip().lower() in \
                     ("dark", "light", "system"):
@@ -1886,11 +2051,11 @@ class Store(object):
             pass
 
     def save(self):
-        """原子写入；磁盘不可写时静默跳过，不影响使用。"""
+        """原子写入；磁盘不可写时静默跳过，不影响使用。返回是否真的写盘。"""
         directory = os.path.dirname(self.path)
         try:
             if directory and not os.path.isdir(directory):
-                os.makedirs(directory)
+                os.makedirs(directory, exist_ok=True)
             temp = self.path + ".tmp"
             with open(temp, "w", encoding="utf-8") as handle:
                 json.dump({"version": DATA_VERSION, "items": self.items,
@@ -1898,7 +2063,8 @@ class Store(object):
                           handle, ensure_ascii=False, indent=2)
             os.replace(temp, self.path)
         except (IOError, OSError):
-            pass
+            return False
+        return True
 
     # ---- 备份 / 导出 / 导入 ----
     def backup_copy(self, tag="import-backup"):
@@ -1954,15 +2120,21 @@ class Store(object):
         return len(self.items)
 
     def import_json(self, path):
-        """用导出的 JSON 覆盖当前数据（先验证文件再动数据）；返回 (条目数, 归档数)。"""
+        """用导出的 JSON 覆盖当前数据（先验证；写盘失败回滚内存）；返回 (条目数, 归档数)。"""
         with open(path, "r", encoding="utf-8") as handle:
             raw = json.load(handle)
         if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
             raise ValueError("不是有效的待办导出文件（缺少 items 列表）")
         if not raw["items"] and not raw.get("archive"):
             raise ValueError("导出文件里没有条目，拒绝用它清空数据")
-        self._apply(raw, with_ui=False)
-        self.save()
+        before = (self.items, self.archive, self._next_id)
+        try:
+            self._apply(raw, with_ui=False)
+            if not self.save():
+                raise IOError("写入数据文件失败")
+        except Exception:
+            self.items, self.archive, self._next_id = before
+            raise
         return len(self.items), len(self.archive)
 
     def import_todotxt(self, path):
@@ -2103,7 +2275,8 @@ class Store(object):
                              "series": item.get("series")})
         self._trim_archive()
         if nxt <= now:                   # 中间漏了一期以上：只推到最近的一期，不累积
-            caught = repeat_catch_up(rule, done.get("plan") or nxt, now)
+            caught = repeat_catch_up(rule, done.get("plan") or nxt, now,
+                                     completed=done.get("at"))
             if caught:
                 nxt = caught
         item["state"] = STATE_TODO
@@ -2149,6 +2322,8 @@ class Store(object):
                 rule = repeat_parse(rule)
                 item["repeat"] = rule
                 if rule is None:
+                    item["repeat_done"] = None
+                    item["wake_at"] = None
                     self.save()
                     return item, None
                 if not item.get("series"):
@@ -2158,15 +2333,24 @@ class Store(object):
                 if nxt is not None:
                     item["remind_at"] = nxt
                     item["fired_plan"] = None
+                item["repeat_done"] = None
+                item["wake_at"] = None
+                if self.state_of(item) == STATE_DONE:
+                    # 改周期 = 按新规则重新开始：完成态先恢复为未完成，否则次日会被当普通完成归档
+                    item["state"] = STATE_TODO
+                    item["done"] = False
+                    item["done_at"] = None
                 self.save()
                 return item, nxt
         return None, None
 
     def clear_repeat(self, item_id):
-        """停止重复：只清规则 —— 条目、当前提醒、series 都留着（归档里那串还在）。"""
+        """停止重复：只清规则和「等下一期」的休眠标记 —— 条目、当前提醒、series 都留着。"""
         for item in self.items:
             if item["id"] == item_id:
                 item["repeat"] = None
+                item["repeat_done"] = None
+                item["wake_at"] = None
                 self.save()
                 return item
         return None
@@ -2242,6 +2426,15 @@ class Store(object):
         except (TypeError, ValueError):
             return None
         return value if value > 0 else None
+
+    @staticmethod
+    def _load_created(entry):
+        """创建时间：坏数据回退为现在，不让一条脏记录拖垮整个启动。"""
+        try:
+            value = float(entry.get("created") or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else time.time()
 
     @staticmethod
     def _load_series(entry):
@@ -2346,7 +2539,12 @@ class Store(object):
         return None
 
     def toggle_step(self, item_id, index):
-        """勾选第 index 个子步骤（不动主条目的状态）。"""
+        """勾选第 index 个子步骤；默认不动主条目的状态。
+
+        ``ui.steps_autocomplete`` 打开时：勾完最后一条、且主条目还没完成，
+        主条目跟着完成（走 ``_set_state``，done_at / 周期 / 提醒同一套逻辑）。
+        取消勾选子步骤不会把已完成的主条目翻回未完成；开关只管之后的勾选动作。
+        """
         for item in self.items:
             if item["id"] == item_id:
                 steps = self.steps_of(item)
@@ -2354,6 +2552,11 @@ class Store(object):
                     return None
                 steps[index]["done"] = not steps[index]["done"]
                 item["steps"] = steps
+                if (self.ui.get("steps_autocomplete")
+                        and self.state_of(item) != STATE_DONE
+                        and all(step["done"] for step in steps)):
+                    self._set_state(item, STATE_DONE)      # 内部会 save
+                    return item
                 self.save()
                 return item
         return None
@@ -2601,7 +2804,7 @@ class Store(object):
         keep, moved = [], []
         for item in self.items:
             done_at = item.get("done_at")
-            if item.get("state") == STATE_DONE and done_at and done_at < boundary:
+            if self.state_of(item) == STATE_DONE and done_at and done_at < boundary:
                 if self.reset_repeat_instance(item, now) is not None:
                     keep.append(item)          # 周期条目：翻到下一期，留在清单里
                 else:
@@ -2626,15 +2829,17 @@ class Store(object):
         """「归档已完成」按钮：普通条目进归档；周期条目翻到下一期、留在清单里。"""
         now = time.time() if now is None else now
         keep, moved = [], []
+        flipped = False
         for item in self.items:
             if self.state_of(item) == STATE_DONE:
                 if self.reset_repeat_instance(item, now) is not None:
                     keep.append(item)
+                    flipped = True
                 else:
                     moved.append(item)
             else:
                 keep.append(item)
-        changed = len(moved) or len(keep) != len(self.items)
+        changed = flipped or len(moved) or len(keep) != len(self.items)
         for item in moved:
             self._archive_item(item, "cleared", now)  # 归档，不再真删
         self.items = keep
@@ -2652,7 +2857,7 @@ class Store(object):
         return len([item for item in items if self.state_of(item) == STATE_WAITING])
 
     def has_done(self):
-        return any(item["done"] for item in self.items)
+        return any(self.state_of(item) == STATE_DONE for item in self.items)
 
 
 
@@ -3454,7 +3659,8 @@ class Row(Gtk.EventBox):
                 entries.insert(index + 1, new_line)
                 done_flags.insert(index + 1, False)
                 if len(entries) > STEP_MAX:
-                    entries.pop()
+                    entries.pop(index + 1)
+                    done_flags.pop(index + 1)
                     new_line.destroy()
                     self.app.flash_hint("一条最多 %d 个子步骤" % STEP_MAX)
                     return
@@ -4123,6 +4329,13 @@ class TodoWindow(object):
         theme_item.set_submenu(theme_menu)
         self.window_menu.append(theme_item)
         self._sync_theme_menu()
+        # 子步骤全勾后是否自动完成主待办（2026-12-17 内测反馈：两种用法都要，做成开关）
+        self._steps_auto_item = Gtk.CheckMenuItem(
+            label=tr("子步骤全勾后自动完成主待办",
+                     "Complete the todo when all sub-steps are checked"))
+        self._steps_auto_item.set_active(bool(self.store.ui.get("steps_autocomplete")))
+        self._steps_auto_item.connect("toggled", self._on_steps_auto_toggled)
+        self.window_menu.append(self._steps_auto_item)
         self._sound_item = Gtk.CheckMenuItem(label=tr("提醒声音", "Reminder sound"))
         self._sound_item.set_active(bool(self.store.ui.get("sound", True)))
         self._sound_item.connect("toggled", self._on_sound_toggled)
@@ -4405,6 +4618,7 @@ class TodoWindow(object):
     def _apply_user_size(self, width, height):
         """用户拉过窗口：宽度只守下限（内容由 Clamp 限到 520 居中），高度记下来。"""
         self._resize_job = None
+        prev_width = int(self.store.ui.get("width") or self.panel_w or 0)
         width = max(PANEL_W_MIN, int(width))
         height = max(140, int(height))
         if (width, height) == (self.panel_w, int(self.store.ui.get("height") or 0)):
@@ -4414,7 +4628,7 @@ class TodoWindow(object):
         self.store.ui["width"] = width
         self.store.ui["height"] = height
         self.store.save()
-        if width != int(self.store.ui.get("width") or width):
+        if width != prev_width:
             self._apply_geometry(width, height)
         self.fit_window()
 
@@ -4583,7 +4797,12 @@ class TodoWindow(object):
             self.listbox.reorder_child(row, first)
             row.show_all()
             self.rows[item["id"]] = row
-            position = visible.index(item)
+            # row_widgets 必须与 listbox 里的真实行顺序一致：按控件位置算插入点，
+            # 不假设 visible 的顺序与分组后的界面顺序一致（筛选/排序时可能不同）。
+            children = self.listbox.get_children()
+            new_index = children.index(row)
+            position = sum(1 for _item_id, other in self.row_widgets
+                           if children.index(other) < new_index)
             self.row_widgets.insert(position, (item["id"], row))
         else:
             self.render(keep_scroll=False)
@@ -4631,11 +4850,24 @@ class TodoWindow(object):
         self.render()
 
     def toggle_step_item(self, item_id, index):
+        before = self.find_item(item_id)
+        was_done = before is not None and self.store.state_of(before) == STATE_DONE
         item = self.store.toggle_step(item_id, index)
         if item is None:
             return
         self.redraw_row(item_id)
         self._update_footer()
+        if not was_done and self.store.state_of(item) == STATE_DONE:
+            # 「子步骤全勾→自动完成」开关触发：和点主圆圈一样延迟归位并给提示
+            self.schedule_regroup()
+            done_info = self.store.repeat_done_of(item)
+            if done_info is not None and done_info.get("next"):
+                self.flash_hint(tr("子步骤全部完成，主待办已自动完成 · 下次 %s",
+                                   "All sub-steps done — todo completed · next %s")
+                                % format_remind_time(done_info["next"]))
+            else:
+                self.flash_hint(tr("子步骤全部完成，主待办已自动完成",
+                                   "All sub-steps done — todo completed"))
 
     def remove_item(self, item_id):
         record = self.store.pop(item_id)
@@ -4649,10 +4881,13 @@ class TodoWindow(object):
         if self._undo is None:
             return
         record = self._undo
-        self._undo = None
-        self._hide_undo()
         if self.store.restore(record):
+            self._hide_undo()
             self.render()
+        else:
+            self._hide_undo()
+            self.flash_hint(tr("撤销失败：条目可能已存在或数据异常",
+                               "Undo failed: the item may already exist or the data is invalid"))
 
     def show_undo(self, record):
         text = record["item"]["text"].strip()
@@ -4681,6 +4916,7 @@ class TodoWindow(object):
                 pass
             self._undo_job = None
         self.undo_btn.hide()
+        self.update_hint()
 
     def clear_done(self):
         moved = self.store.clear_done()
@@ -4860,7 +5096,7 @@ class TodoWindow(object):
         if self.steps_edit_open and self._steps_edit_id == item_id:
             row = self.rows.get(item_id)
             if row is not None:
-                row._steps_focus(step_index or self._steps_active)
+                row._steps_focus(step_index if step_index is not None else self._steps_active)
             return
         self.end_edit_all(save=True)
         row = self.rows.get(item_id)
@@ -4939,10 +5175,15 @@ class TodoWindow(object):
 
         priority = self.store.priority_of(item)
         sub = Gtk.Menu()
+        radio_group = None
         for value, label in ((PRIORITY_HIGH, tr("高", "High")),
                              (PRIORITY_MID, tr("中", "Mid")),
                              (PRIORITY_NONE, tr("无", "None"))):
-            entry = Gtk.RadioMenuItem(label=label)
+            if radio_group is None:
+                entry = Gtk.RadioMenuItem(label=label)
+                radio_group = entry
+            else:
+                entry = Gtk.RadioMenuItem.new_with_label_from_widget(radio_group, label)
             if value == priority:
                 entry.set_active(True)
             entry.connect("activate",
@@ -5178,6 +5419,10 @@ class TodoWindow(object):
 
     def _on_sound_toggled(self, item):
         self.store.ui["sound"] = bool(item.get_active())
+        self.store.save()
+
+    def _on_steps_auto_toggled(self, item):
+        self.store.ui["steps_autocomplete"] = bool(item.get_active())
         self.store.save()
 
     def _on_topmost_toggled(self, item):
@@ -5500,7 +5745,8 @@ class TodoWindow(object):
         box.set_margin_end(16)
         box.set_margin_top(12)
         box.set_margin_bottom(8)
-        label = Gtk.Label(label=tr("什么时候提醒（HH:MM）", "When to remind (HH:MM)"))
+        label = Gtk.Label(label=tr("什么时候提醒（HH:MM 或 12月25日 09:00）",
+                                   "When to remind (HH:MM or 12-25 09:00)"))
         label.set_xalign(0)
         box.pack_start(label, False, False, 0)
         entry = Gtk.Entry()
@@ -5509,8 +5755,9 @@ class TodoWindow(object):
             entry.set_text(format_remind_time(current))
             entry.select_region(0, -1)
         else:
-            entry.set_placeholder_text(tr("比如 15:30（过了这个点就落到明天）",
-                                                "e.g. 15:30 (past today → tomorrow)"))
+            entry.set_placeholder_text(
+                tr("比如 15:30；或 12月25日（按 09:00）",
+                   "e.g. 15:30, or 12-25 (09:00)"))
         box.pack_start(entry, False, False, 0)
         error = Gtk.Label(label="")
         error.get_style_context().add_class("dlg-error")
@@ -5522,7 +5769,8 @@ class TodoWindow(object):
         def submit(_dialog=None, _response=None):
             when = parse_remind_time(entry.get_text())
             if when is None:
-                error.set_text(tr("写成 15:30 这样", "Use a time like 15:30"))
+                error.set_text(tr("写成 15:30、12月25日 或 12月25日 09:00",
+                                  "Use 15:30, 12-25 or 12-25 09:00"))
                 return
             self.store.set_reminder(item_id, when)
             self.redraw_row(item_id)
@@ -5770,13 +6018,18 @@ class TodoWindow(object):
         widget.connect("scroll-event", self._on_wheel)
 
     def _on_wheel(self, _widget, event):
-        if event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.SMOOTH):
-            dy = event.delta_y if hasattr(event, "delta_y") else -2.0
-            self.scrolled.get_vadjustment().set_value(
-                self.scrolled.get_vadjustment().get_value() + dy * 12)
-        elif event.direction == Gdk.ScrollDirection.DOWN:
-            self.scrolled.get_vadjustment().set_value(
-                self.scrolled.get_vadjustment().get_value() + 24)
+        adjustment = self.scrolled.get_vadjustment()
+        direction = event.direction
+        if direction == Gdk.ScrollDirection.SMOOTH:
+            # 平滑滚动没有固定方向：按 delta_y 的正负滚（向下为正）
+            dy = getattr(event, "delta_y", 0.0) or 0.0
+            if dy:
+                adjustment.set_value(adjustment.get_value() + dy * 12)
+        elif direction == Gdk.ScrollDirection.UP:
+            # 离散滚轮事件上 delta_y 可能是 0，不能用它推方向
+            adjustment.set_value(adjustment.get_value() - 24)
+        elif direction == Gdk.ScrollDirection.DOWN:
+            adjustment.set_value(adjustment.get_value() + 24)
         return True
 
     # ---- 退出 ----
@@ -6000,6 +6253,7 @@ class ArchiveWindow(object):
         if getattr(self, "_drag", None) is None:
             return False
         if not (event.state & Gdk.ModifierType.BUTTON1_MASK):
+            self._drag = None
             return False
         self.win.move(int(event.x_root - self._drag["x"]),
                       int(event.y_root - self._drag["y"]))
@@ -6095,6 +6349,27 @@ def run_check():
             if sorted((i["id"], i["text"]) for i in restore_store.items) != \
                     sorted((i["id"], i["text"]) for i in reloaded.items):
                 problems.append("导入后条目内容不一致")
+        # 导入写盘失败时必须回滚内存，不能“导入成功但磁盘还是旧数据”
+        atomic_path = os.path.join(temp_dir, "atomic.json")
+        atomic_store = Store(atomic_path)
+        atomic_store.add("原条目")
+        incoming_path = os.path.join(temp_dir, "incoming.json")
+        with open(incoming_path, "w", encoding="utf-8") as handle:
+            json.dump({"version": DATA_VERSION,
+                       "items": [{"id": 1, "text": "新条目"}],
+                       "archive": [], "ui": {}}, handle, ensure_ascii=False)
+        real_save = atomic_store.save
+        atomic_store.save = lambda: False
+        rollback_ok = False
+        try:
+            atomic_store.import_json(incoming_path)
+        except (IOError, OSError):
+            rollback_ok = True
+        finally:
+            atomic_store.save = real_save
+        if not rollback_ok or [i["text"] for i in atomic_store.items] != ["原条目"]:
+            problems.append("import_json 写盘失败时没有回滚内存: %r"
+                            % ([i["text"] for i in atomic_store.items],))
         csv_path = os.path.join(temp_dir, "backup.csv")
         if reloaded.export_csv(csv_path) != len(reloaded.items):
             problems.append("导出 CSV 的行数不对")
@@ -6115,6 +6390,14 @@ def run_check():
         legacy = Store(legacy_path)
         if len(legacy.items) != 1 or legacy.state_of(legacy.items[0]) != STATE_DONE:
             problems.append("没有 version 字段的旧文件没有按 v1 读出")
+        legacy_done = Store(os.path.join(temp_dir, "legacy-done.json"))
+        legacy_done.items.append({"id": 8, "text": "老格式无 state", "done": True,
+                                  "done_at": time.time() - 2 * 86400})
+        if not legacy_done.has_done():
+            problems.append("has_done 没兼容只有 done 没有 state 的条目")
+        if legacy_done.archive_completed(now=time.time()) != 1 \
+                or any(item.get("id") == 8 for item in legacy_done.items):
+            problems.append("archive_completed 没归档只有 done 没有 state 的老条目")
         # 2) 版本过新：拒绝读取、原文件移到 .newer，绝不能读成空清单再覆盖
         newer_path = os.path.join(temp_dir, "newer.json")
         with open(newer_path, "w", encoding="utf-8") as handle:
@@ -6220,6 +6503,19 @@ def run_check():
             problems.append("旧格式数据读进来没有按状态归位: %r"
                             % ([item["text"] for item in legacy.items],))
 
+        # created 是坏类型时不能让整个启动崩掉，回退为当前时间
+        bad_created_path = os.path.join(temp_dir, "bad-created.json")
+        with open(bad_created_path, "w", encoding="utf-8") as handle:
+            json.dump({"items": [
+                {"id": 1, "text": "字符串时间", "created": "2026-01-01"},
+                {"id": 2, "text": "列表时间", "created": [1, 2]},
+            ]}, handle)
+        bad_created = Store(bad_created_path)
+        if len(bad_created.items) != 2 or not all(
+                isinstance(item.get("created"), (int, float)) for item in bad_created.items):
+            problems.append("created 为坏类型时没有回退为时间戳: %r"
+                            % ([item.get("created") for item in bad_created.items],))
+
         # ---- 全局快捷键的解析（纯逻辑，两平台共用；真机注册在各自后端里）----
         hotkey_cases = {"Super+T": (0x40, "t"), "ctrl+alt+k": (0x0C, "k"),
                         "F5": (0x00, "F5"), "Shift+Space": (0x01, "space")}
@@ -6237,6 +6533,84 @@ def run_check():
                             % (format_hotkey("super+t"), format_hotkey("ctrl+alt+k")))
         if parse_hotkey("Super+T") != parse_hotkey("super-t"):
             problems.append("快捷键对大小写和连字符应当等价")
+
+        # ---- 单实例 IPC：异常清理 / 连接超时 / 连接失败关闭 fd ----
+        old_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = temp_dir
+        try:
+            ipc_path = ipc_socket_path()
+
+            class _NoFileHandler(object):
+                def createfilehandler(self, *_args):
+                    raise AttributeError("createfilehandler unavailable")
+
+            class _BrokenRoot(object):
+                tk = _NoFileHandler()
+
+            single_instance_start(_BrokenRoot(), lambda: None, None)
+            if _SERVER is not None or os.path.exists(ipc_path):
+                problems.append("文件事件注册失败后套接字未关闭/路径未清理")
+            if os.path.isdir("/proc/self/fd"):
+                before_fds = len(os.listdir("/proc/self/fd"))
+                for _ in range(3):
+                    if raise_running_instance():
+                        problems.append("没有监听时 raise_running_instance 应返回 False")
+                after_fds = len(os.listdir("/proc/self/fd"))
+                if after_fds > before_fds:
+                    problems.append("连接失败时客户端套接字没有关闭（fd %d → %d）"
+                                    % (before_fds, after_fds))
+
+            class _FakeTk(object):
+                def createfilehandler(self, server, mask, handler):
+                    self.handler = handler
+
+                def deletefilehandler(self, server):
+                    self.handler = None
+
+            class _FakeRoot(object):
+                tk = _FakeTk()
+
+            ipc_root = _FakeRoot()
+            raised = []
+            single_instance_start(ipc_root, lambda: raised.append(True), None)
+            if not instance_running():
+                problems.append("有实例监听时 instance_running() 应为 True")
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.connect(ipc_path)
+            import threading
+            elapsed = []
+
+            def _serve():
+                started = time.time()
+                ipc_root.tk.handler(None, None)
+                elapsed.append(time.time() - started)
+
+            worker = threading.Thread(target=_serve)
+            worker.daemon = True
+            worker.start()
+            worker.join(1.5)
+            if worker.is_alive():
+                problems.append("IPC 客户端连上不发数据时阻塞主循环超过 1.5 秒")
+            client.close()
+            worker.join(2.0)
+            single_instance_stop(ipc_root)
+            if not raised:
+                problems.append("IPC 连接超时后没有走唤回分支")
+            # 崩溃残留：socket 文件还在但没人监听，不能当成实例在运行
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(ipc_path)
+            stale.close()
+            if not os.path.exists(ipc_path):
+                problems.append("残留 socket 文件没建出来")
+            elif instance_running():
+                problems.append("残留 socket 文件被误判成实例在运行")
+            if os.path.exists(ipc_path):
+                os.unlink(ipc_path)
+        finally:
+            if old_runtime is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old_runtime
         # v0.5.1：注册失败要说清原因，--doctor 要能真抓一次键
         for code in ("parse", "x11", "layout", "occupied", "怪东西"):
             if not hotkey_error_text(code):
@@ -6294,6 +6668,43 @@ def run_check():
         bad_item["steps"] = [None, 12, {"text": "  "}, {"text": "好", "done": 1}]
         if [x["text"] for x in bad_steps.steps_of(bad_item)] != ["好"]:
             problems.append("混杂的 steps 数据没有被清理: %r" % (bad_steps.steps_of(bad_item),))
+
+        # 子步骤全勾后自动完成主待办（2026-12-17 内测反馈加的开关）：
+        # 默认关；开了才生效；取消勾选不回退；落盘；打开开关不追溯改已有条目
+        auto_path = os.path.join(temp_dir, "steps-auto.json")
+        auto = Store(auto_path)
+        if auto.ui.get("steps_autocomplete") is not False:
+            problems.append("子步骤自动完成开关默认应当关闭: %r"
+                            % (auto.ui.get("steps_autocomplete"),))
+        at1 = auto.add("自动完成测试")
+        auto.set_steps(at1["id"], ["甲", "乙"])
+        auto.toggle_step(at1["id"], 0)
+        if auto.state_of(at1) == STATE_DONE:
+            problems.append("开关关闭时勾子步骤不该自动完成主待办")
+        auto.ui["steps_autocomplete"] = True
+        auto.save()
+        auto.toggle_step(at1["id"], 1)
+        if auto.state_of(at1) != STATE_DONE or not at1.get("done") \
+                or not at1.get("done_at"):
+            problems.append("开关打开后勾完最后一个子步骤，主待办没有自动完成: %r"
+                            % (auto.state_of(at1),))
+        auto.toggle_step(at1["id"], 1)
+        if auto.state_of(at1) != STATE_DONE:
+            problems.append("取消勾选子步骤不该把已完成的主待办翻回未完成")
+        reloaded_auto = Store(auto_path)
+        if not reloaded_auto.ui.get("steps_autocomplete"):
+            problems.append("子步骤自动完成开关没有落盘")
+        if reloaded_auto.state_of(reloaded_auto.items[0]) != STATE_DONE:
+            problems.append("自动完成的主待办状态没有落盘")
+        at2 = auto.add("已经全勾的条目")
+        auto.set_steps(at2["id"], [{"text": "甲", "done": True}])
+        auto.ui["steps_autocomplete"] = False
+        auto.save()
+        auto.toggle_step(at2["id"], 0)          # 取消勾选 → 主条目仍不变
+        auto.ui["steps_autocomplete"] = True
+        auto.save()
+        if auto.state_of(at2) == STATE_DONE:
+            problems.append("打开开关不该追溯改动已经存在的条目")
 
         # ---- 优先级 / 「今天要办的」----
         marks = Store(os.path.join(temp_dir, "marks.json"))
@@ -6386,6 +6797,49 @@ def run_check():
         if not format_remind_time(base + 23 * 3600, now=base).startswith(
                 tr("明天", "tomorrow")):
             problems.append("format_remind_time 明天格式不对")
+        # 夏令时回拨日：现在 +24h 可能还是同一天；「明天」必须按日历日算（TZ 有 DST 时才触发）
+        dst_now = time.mktime((2026, 11, 1, 0, 30, 0, 0, 0, -1))
+        dst_target = time.mktime((2026, 11, 2, 9, 0, 0, 0, 0, -1))
+        if format_remind_time(dst_target, now=dst_now) != tr("明天 ", "tomorrow ") + "09:00":
+            problems.append("format_remind_time 在夏令时回拨日把明天认错: %r"
+                            % (format_remind_time(dst_target, now=dst_now),))
+
+        # 指定日期提醒（反馈：只能设时间点，不能设某月某天）
+        def at(month, day, year=2026, hh=9, mm=0):
+            return time.mktime((year, month, day, hh, mm, 0, 0, 0, -1))
+
+        if parse_remind_time("10-23", now=base) != at(10, 23):
+            problems.append("parse_remind_time 没认出「10-23」（默认 09:00）")
+        if parse_remind_time("10月23日 8:30", now=base) != at(10, 23, hh=8, mm=30):
+            problems.append("parse_remind_time 没认出「10月23日 8:30」")
+        if parse_remind_time("10-22 10:00", now=base) != at(10, 22, hh=10):
+            problems.append("parse_remind_time 没认出今天晚些的「10-22 10:00」")
+        if parse_remind_time("12-25 15:30", now=base) != at(12, 25, hh=15, mm=30):
+            problems.append("parse_remind_time 没认出「12-25 15:30」")
+        if parse_remind_time("2026-12-25 15:30", now=base) != at(12, 25, hh=15, mm=30):
+            problems.append("parse_remind_time 没认出「2026-12-25 15:30」")
+        if parse_remind_time("2026年12月25日", now=base) != at(12, 25):
+            problems.append("parse_remind_time 没认出「2026年12月25日」")
+        if parse_remind_time("10-22", now=base) != at(10, 22, year=2027):
+            problems.append("已经过去的月日应该落到明年: %r"
+                            % (parse_remind_time("10-22", now=base),))
+        if parse_remind_time("02-29", now=base) != at(2, 29, year=2028):
+            problems.append("不写年份的 2 月 29 日应该落到下一个闰年: %r"
+                            % (parse_remind_time("02-29", now=base),))
+        if parse_remind_time("明天 09:30", now=base) != at(10, 23, hh=9, mm=30):
+            problems.append("parse_remind_time 没认出回填的「明天 09:30」")
+        if parse_remind_time("tomorrow 09:30", now=base) != at(10, 23, hh=9, mm=30):
+            problems.append("parse_remind_time 没认出回填的「tomorrow 09:30」")
+        for bad in ("2025-01-01 09:00", "2026-02-29", "2月30日", "13-01",
+                    "12-25 25:00", "12-25 09:60", "12-25 9"):
+            if parse_remind_time(bad, now=base) is not None:
+                problems.append("非法日期提醒应当返回 None: %r" % (bad,))
+        if format_remind_time(at(12, 25), now=base) != "12-25 09:00":
+            problems.append("format_remind_time 全年内日期格式不对: %r"
+                            % (format_remind_time(at(12, 25), now=base),))
+        if format_remind_time(at(10, 22, year=2027), now=base) != "2027-10-22 09:00":
+            problems.append("format_remind_time 跨年应带年份: %r"
+                            % (format_remind_time(at(10, 22, year=2027), now=base),))
 
         remind = Store(os.path.join(temp_dir, "remind.json"))
         r1 = remind.add("九点半交材料")
@@ -6464,7 +6918,8 @@ def run_check():
         if Store(path).ui.get("theme") not in ("dark", "light", "system"):
             problems.append("默认主题不在三档里: %r" % (Store(path).ui.get("theme"),))
         # 认不出的主题值回退到默认，不污染窗口状态
-        bad_theme = json.load(open(path, "r", encoding="utf-8"))
+        with open(path, "r", encoding="utf-8") as handle:
+            bad_theme = json.load(handle)
         bad_theme.setdefault("ui", {})["theme"] = "neon"
         bad_theme_path = os.path.join(temp_dir, "bad-theme.json")
         with open(bad_theme_path, "w", encoding="utf-8") as handle:
@@ -6526,6 +6981,24 @@ def run_check():
             problems.append("损坏的数据文件应回退为空清单")
         if not os.path.exists(path + ".broken"):
             problems.append("损坏的数据文件未备份")
+
+        # 启动时 Store 读失败：给可读报错并返回 None（不把异常甩给上层）
+        import contextlib
+        import io
+        real_store = globals()["Store"]
+
+        def _broken_store(_path):
+            raise RuntimeError("坏掉的数据文件")
+
+        try:
+            globals()["Store"] = _broken_store
+            stderr_buffer = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buffer):
+                startup_result = _load_startup_store()
+        finally:
+            globals()["Store"] = real_store
+        if startup_result is not None or not stderr_buffer.getvalue().strip():
+            problems.append("启动时 Store 读失败没有给可读报错")
 
         # ---- GTK 界面构造（窗口保持隐藏，不打扰桌面）----
         win = None
@@ -6732,6 +7205,38 @@ def run_check():
             if not ui_store.steps_of(app.find_item(first["id"]))[0]["done"]:
                 problems.append("点小方框没有勾上子步骤")
 
+            # 子步骤全勾自动完成开关（标题栏右键菜单勾选项）：默认关；勾上才自动完成
+            auto_box = getattr(app, "_steps_auto_item", None)
+            if auto_box is None:
+                problems.append("标题栏菜单里没有「子步骤全勾后自动完成主待办」开关")
+            else:
+                if auto_box.get_active() or app.store.ui.get("steps_autocomplete"):
+                    problems.append("子步骤自动完成开关默认应当关闭")
+                auto_box.set_active(True)
+                if not app.store.ui.get("steps_autocomplete") \
+                        or not Store(ui_path).ui.get("steps_autocomplete"):
+                    problems.append("勾上「子步骤全勾后自动完成」没有落盘")
+                auto_item = ui_store.add("界面自检自动完成")
+                ui_store.set_steps(auto_item["id"], ["甲", "乙"])
+                app.render(keep_scroll=False)
+                app.toggle_step_item(auto_item["id"], 0)
+                if ui_store.state_of(app.find_item(auto_item["id"])) == STATE_DONE:
+                    problems.append("只勾了一个子步骤就自动完成了主待办")
+                app.toggle_step_item(auto_item["id"], 1)
+                if ui_store.state_of(app.find_item(auto_item["id"])) != STATE_DONE:
+                    problems.append("开关打开后勾完最后一个子步骤，主待办没有自动完成")
+                if "自动完成" not in app.hint.get_text():
+                    problems.append("子步骤自动完成后底部没有提示: %r"
+                                    % (app.hint.get_text(),))
+                auto_box.set_active(False)
+                if app.store.ui.get("steps_autocomplete") \
+                        or Store(ui_path).ui.get("steps_autocomplete"):
+                    problems.append("取消「子步骤全勾后自动完成」没有关闭/落盘")
+                app._cancel_regroup()
+                app._restore_hint()
+                ui_store.pop(auto_item["id"])
+                app.render(keep_scroll=False)
+
             # 删除 + 撤销
             before_count = len(ui_store.items)
             app.remove_item(second["id"])
@@ -6742,6 +7247,9 @@ def run_check():
             app.undo_delete()
             if len(ui_store.items) != before_count:
                 problems.append("撤销删除没有把条目放回去")
+            if "已删除" in app.hint.get_text():
+                problems.append("撤销后底部提示仍停在「已删除」: %r"
+                                % (app.hint.get_text(),))
 
             # 已完成组折叠
             done_item = ui_store.add("界面自检已完成")
@@ -6965,6 +7473,54 @@ def run_check():
                 problems.append("「跟随系统」没有落盘")
             app.set_theme("dark")       # 复原，别把后续断言带到浅色上
 
+            # 滚轮：UP 在 delta_y=0 时也要向上滚；SMOOTH 按 delta_y 的正负滚
+            class _WheelAdj(object):
+                def __init__(self, value):
+                    self.value = value
+
+                def get_value(self):
+                    return self.value
+
+                def set_value(self, value):
+                    self.value = value
+
+            class _WheelApp(object):
+                def __init__(self, value):
+                    self.adj = _WheelAdj(value)
+                    self.scrolled = type("_Scrolled", (), {
+                        "get_vadjustment": lambda _self: self.adj})()
+
+            class _WheelEvent(object):
+                def __init__(self, direction, delta_y=0.0):
+                    self.direction = direction
+                    self.delta_y = delta_y
+
+            wheel_self = _WheelApp(100.0)
+            TodoWindow._on_wheel(
+                wheel_self, None, _WheelEvent(Gdk.ScrollDirection.UP, 0.0))
+            if wheel_self.adj.value != 76.0:
+                problems.append("滚轮向上在 delta_y=0 时没有滚动: %r"
+                                % (wheel_self.adj.value,))
+            TodoWindow._on_wheel(
+                wheel_self, None, _WheelEvent(Gdk.ScrollDirection.SMOOTH, 2.0))
+            if wheel_self.adj.value != 100.0:
+                problems.append("滚轮平滑向下没有按 delta_y 滚动: %r"
+                                % (wheel_self.adj.value,))
+            TodoWindow._on_wheel(
+                wheel_self, None, _WheelEvent(Gdk.ScrollDirection.DOWN, 0.0))
+            if wheel_self.adj.value != 124.0:
+                problems.append("滚轮向下没有滚动: %r" % (wheel_self.adj.value,))
+
+            # 新增条目只插一行后，row_widgets 的顺序必须和 listbox 里的行顺序一致
+            app.entry.set_text("界面自检新增")
+            app.add_from_entry()
+            children = app.listbox.get_children()
+            row_positions = [children.index(row) for _item_id, row in app.row_widgets]
+            if row_positions != sorted(row_positions):
+                problems.append("insert_item 后 row_widgets 顺序与界面不一致")
+            if not app.row_widgets or app.row_widgets[0][0] != app.store.items[0]["id"]:
+                problems.append("新增条目没有排在未完成组最前")
+
             app._remind_stop()
             app._cancel_regroup()
             app._hide_undo()
@@ -7035,9 +7591,21 @@ def _x11_load():
         return None
 
 
+def _directory_writable(path):
+    """目录（或最近的已存在父目录）是否可写；供 --doctor 判断数据目录。"""
+    probe = os.path.abspath(path)
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return os.path.isdir(probe) and os.access(probe, os.W_OK)
+
+
 def run_doctor():
     rows = []
     caps = []
+    display = None
     if gtk_ready():
         install_css()
 
@@ -7150,7 +7718,7 @@ def run_doctor():
             tr("Wayland 会话：不使用 X11 全局抓键（%s 不可用）",
                "Wayland session: no X11 key grab (%s unavailable)") % configured)
     else:
-        running = os.path.exists(ipc_socket_path())
+        running = instance_running()
         grabbed, code = X11Hotkey().probe(configured)
         if running and grabbed:
             row(tr("全局快捷键", "global hotkey"), "WARN",
@@ -7173,7 +7741,7 @@ def run_doctor():
     row(tr("数据文件", "data file"), "OK" if os.path.exists(path) else "WARN",
         "%s%s" % (path, "" if os.path.exists(path) else tr("（还没有，首次保存时创建）", " (not yet; created on first save)")))
     directory = os.path.dirname(path)
-    writable = os.path.isdir(directory) or os.path.isdir(os.path.dirname(directory))
+    writable = _directory_writable(directory)
     row(tr("数据目录可写", "data directory writable"), "OK" if writable else "FAIL", directory)
     try:
         store = Store(path)
@@ -7207,8 +7775,9 @@ def run_doctor():
                 parts.append("%dx%d@%d,%d" % (geometry.width, geometry.height,
                                               geometry.x, geometry.y))
             row(tr("显示器", "monitors"), "OK", tr("%d 个：%s", "%d: %s") % (count, " / ".join(parts)))
-        except Exception:
-            pass
+        except Exception as error:
+            row(tr("显示器", "monitors"), "WARN",
+                tr("读取显示器信息失败：%s", "failed to read monitor info: %s") % (error,))
     row(tr("界面缩放", "UI scaling"), "OK", tr("由系统 DPI / GTK 缩放决定（不再自己算像素）", "decided by system DPI / GTK scaling"))
 
     print("=" * 68)
@@ -7235,7 +7804,7 @@ def _write_crash_log(error):
     try:
         directory = data_dir()
         if not os.path.isdir(directory):
-            os.makedirs(directory)
+            os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, "crash.log")
         with open(path, "a", encoding="utf-8") as handle:
             handle.write("=" * 64 + "\n")
@@ -7246,6 +7815,17 @@ def _write_crash_log(error):
                 type(error), error, error.__traceback__)))
         return path
     except Exception:
+        return None
+
+
+def _load_startup_store():
+    """GUI 启动时读数据文件；失败时给可读错误（不只写 crash.log），返回 None。"""
+    try:
+        return Store(data_file())
+    except Exception as error:
+        sys.stderr.write(tr("读取数据失败：%s（%s）\n",
+                            "Failed to load data: %s (%s)\n")
+                         % (error, data_file()))
         return None
 
 
@@ -7326,6 +7906,9 @@ def main(argv=None):
         store = Store(data_file())
         source = os.path.abspath(os.path.expanduser(args.import_path))
         backup = store.backup_copy("import-backup")
+        if os.path.exists(store.path) and backup is None:
+            sys.stderr.write("导入失败：无法备份当前数据（已中止，当前数据未改动）\n")
+            return 1
         try:
             count, archived = store.import_json(source)
         except (IOError, OSError, ValueError) as error:
@@ -7340,6 +7923,10 @@ def main(argv=None):
         store = Store(data_file())
         source = os.path.abspath(os.path.expanduser(args.import_todotxt))
         backup = store.backup_copy("import-backup")
+        if os.path.exists(store.path) and backup is None:
+            sys.stderr.write(tr("导入失败：无法备份当前数据（已中止，当前数据未改动）\n",
+                                "Import failed: could not back up current data (aborted, data unchanged)\n"))
+            return 1
         try:
             added = store.import_todotxt(source)
         except (IOError, OSError, ValueError) as error:
@@ -7352,7 +7939,7 @@ def main(argv=None):
                  "Merged %d items from todo.txt (backup: %s)")
               % (added, backup or tr("当时还没有数据文件", "none")))
         return 0
-    if args.hotkey:
+    if args.hotkey is not None:
         if parse_hotkey(args.hotkey) is None:
             sys.stderr.write("认不出这个快捷键: %s（写成 Super+T / Ctrl+Alt+K / F5 这样）\n"
                              % args.hotkey)
@@ -7394,7 +7981,10 @@ def main(argv=None):
             win.set_wmclass(APP_ID, APP_ID)   # StartupWMClass 靠它认应用
     except Exception:
         pass
-    window = TodoWindow(win, Store(data_file()))
+    store = _load_startup_store()
+    if store is None:
+        return 1
+    window = TodoWindow(win, store)
     if os.environ.get("DESKTOP_TODO_VERBOSE"):
         # 默认不输出；排障时设 DESKTOP_TODO_VERBOSE=1 就能看到快捷键挂上没有
         print("全局快捷键 = %s（%s）" % (

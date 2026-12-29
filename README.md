@@ -13,14 +13,14 @@
 
 ## 下载
 
-- 安装包（推荐）：[desktop-todo_0.5.3_all.deb](desktop-todo_0.5.3_all.deb)（100K）
+- 安装包（推荐）：[desktop-todo_0.5.4_all.deb](desktop-todo_0.5.4_all.deb)（108K）
 - 源码：[desktop_todo.py](desktop_todo.py)（单文件，`python3 desktop_todo.py` 直接运行）
-- 校验：deb 的 SHA256 `384f8585b2d27eca35f6c7f7a550da53433851e55ef7e5573f4e5bf17c8c7ca5`；完整清单见 `SHA256SUMS`（**源码与安装包各一行**），
+- 校验：deb 的 SHA256 `5ffb751457583892ba921779f21ca94b30c4cc0f91c42af68d26597bf03ae087`；完整清单见 `SHA256SUMS`（**源码与安装包各一行**），
   在同时下载两个文件后运行 `sha256sum -c SHA256SUMS`
 
 ## 安装（三步）
 
-1. 下载本仓库根目录的 `desktop-todo_0.5.3_all.deb`
+1. 下载本仓库根目录的 `desktop-todo_0.5.4_all.deb`
 2. **双击**，按提示输入密码安装
 3. 打开**启动器**，搜「桌面待办挂件」
 
